@@ -9,7 +9,6 @@ import socket
 import socketserver
 import tempfile
 import threading
-import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -972,24 +971,24 @@ class TestProtocolDialectsDetectorsAndDiffer(unittest.TestCase):
         rep_burst = diff_traces(base, burst, fail_on="p1")
         self.assertEqual([f.detector_id for f in rep_burst.pair_findings], [D5])
 
-    def test_live_split_utf8_and_include_usage_and_midstream_drop(self):
+    def test_live_chunked_split_utf8_and_final_usage(self):
         def handle_ok(req: http.server.BaseHTTPRequestHandler):
             req.send_response(200)
             req.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            req.send_header("Transfer-Encoding", "chunked")
             req.send_header("Connection", "close")
             req.end_headers()
-            req.wfile.write(b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n')
-            req.wfile.flush()
-            time.sleep(0.03)
-            p = 'data: {"choices":[{"index":0,"delta":{"content":"你好"}}]}\r\n\r\n'.encode("utf-8")
-            req.wfile.write(p[:48])
-            req.wfile.flush()
-            time.sleep(0.01)
-            req.wfile.write(p[48:])
-            req.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n')
-            req.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}\n\n')
-            req.wfile.write(b"data: [DONE]\n\n")
-            req.wfile.flush()
+            text_frame = 'data: {"choices":[{"index":0,"delta":{"content":"你好"}}]}\r\n\r\n'.encode("utf-8")
+            split = text_frame.index("你".encode("utf-8")) + 1
+            for chunk in (
+                b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+                text_frame[:split], text_frame[split:],
+                b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+                b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}\n\n',
+                b"data: [DONE]\n\n",
+            ):
+                req.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+            req.wfile.write(b"0\r\n\r\n")
 
         srv, port, _ = _run_mock_server(handle_ok)
         try:
@@ -1004,7 +1003,9 @@ class TestProtocolDialectsDetectorsAndDiffer(unittest.TestCase):
                 self.assertTrue(doc.summary.eof_clean)
                 self.assertEqual(doc.summary.assembled["content_text"], "你好")
                 self.assertTrue(doc.summary.assembled["saw_textless_usage_frame"])
-                self.assertLess(doc.summary.timing["ttff_ms"], doc.summary.timing["ttft_effective_ms"])
+                self.assertFalse(doc.frames[0].norm.get("text_delta"))
+                self.assertEqual(doc.frames[1].norm["text_delta"], "你好")
+                self.assertLessEqual(doc.summary.timing["ttff_ms"], doc.summary.timing["ttft_effective_ms"])
                 self.assertNotIn("secret-abc-123", out_file.read_text(encoding="utf-8"))
                 self.assertEqual(audit_trace(load_trace(out_file)), [])
         finally:

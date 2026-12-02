@@ -7,7 +7,9 @@ import http.client
 import http.server
 import io
 import json
+import os
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -614,6 +616,213 @@ class TestProxy(unittest.TestCase):
         self.assertEqual(status["recent_events"][0]["primary_failure_reason"], "Timeout")
         self.assertEqual([body for _, _, _, body in primary_requests], [BODY])
         self.assertEqual([body for _, _, _, body in fallback_requests], [BODY])
+
+    def test_primary_sse_body_timeout_before_first_byte_uses_fallback(self):
+        release = threading.Event()
+
+        def wait_after_headers(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", "100")
+            handler.end_headers()
+            release.wait(5)
+            handler.close_connection = True
+
+        with (
+            _upstream(wait_after_headers) as (primary, primary_requests),
+            _upstream(lambda h: _reply(h, FIRST + TERMINAL)) as (fallback, fallback_requests),
+            _proxy(primary, fallback_url=fallback, timeout=0.25) as (port, _),
+        ):
+            try:
+                with _response(port, "POST", CHAT_PATH, body=BODY) as response:
+                    self.assertEqual(response.getheader("X-Inferdiff-Upstream"), "fallback")
+                    self.assertEqual(response.read(), FIRST + TERMINAL)
+            finally:
+                release.set()
+        self.assertEqual([entry[3] for entry in primary_requests], [BODY])
+        self.assertEqual([entry[3] for entry in fallback_requests], [BODY])
+
+    def test_fallback_replaces_api_key_query_values(self):
+        path = f"{CHAT_PATH}?api%5Fkey=incoming-private&alt=sse"
+        with (
+            _upstream(lambda h: _reply(h, b"", status=503)) as (primary, primary_requests),
+            _upstream(lambda h: _reply(h, FIRST + TERMINAL)) as (fallback, fallback_requests),
+            _proxy(primary, fallback_url=fallback, fallback_api_key="fallback private") as (port, _),
+            _response(port, "POST", path, body=BODY) as response,
+        ):
+            self.assertEqual(response.read(), FIRST + TERMINAL)
+        self.assertEqual(primary_requests[0][1], path)
+        _, fallback_path, headers, _ = fallback_requests[0]
+        self.assertEqual(parse_qsl(urlsplit(fallback_path).query), [("api_key", "fallback private"), ("alt", "sse")])
+        self.assertNotIn("Authorization", headers)
+
+    def test_capture_budget_forwards_entire_stream_and_reports_no_verdict(self):
+        from inferdiff.metrics import METRICS_PATH
+
+        plain = FIRST * 20 + TERMINAL
+        wire = gzip.compress(plain)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("inferdiff.proxy._CAPTURE_BYTES", 256, create=True),
+            _upstream(lambda h: _reply(h, wire, headers=(("Content-Encoding", "gzip"),))) as (origin, _),
+            _proxy(origin, save_dir=tmp) as (port, _),
+        ):
+            with _response(port, "POST", CHAT_PATH, body=BODY) as response:
+                self.assertEqual(response.read(), wire)
+            status, _ = self.status(port, events=1)
+            event = status["recent_events"][0]
+            self.assertEqual(event.get("capture_status"), "limited")
+            self.assertIsNone(event["ttft_ms"])
+            self.assertEqual(event["findings_count"], 0)
+            self.assertEqual(list(Path(tmp).glob("*.trace.jsonl")), [])
+            with _response(port, "GET", METRICS_PATH) as response:
+                metrics = response.read()
+            self.assertIn(b"inferdiff_proxy_active_streams 0\n", metrics)
+
+    def test_many_small_events_also_limit_capture(self):
+        from inferdiff.proxy import _Capture
+
+        capture = _Capture(CHAT_PATH, "text/event-stream", "", False)
+        with patch("inferdiff.proxy._CAPTURE_FRAMES", 2):
+            capture.feed(FIRST * 3, 0)
+            capture.feed(TERMINAL, 1)
+        self.assertTrue(capture.limited)
+        self.assertEqual(capture.wire, [])
+        self.assertIsNone(capture.framer)
+
+    def test_sglang_ndjson_retains_its_dialect_and_wire_usage(self):
+        wire = b'{"text":"hello","meta_info":{"completion_tokens":2,"finish_reason":{"type":"stop"}}}\n'
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _upstream(lambda h: _reply(h, wire, content_type="application/x-ndjson")) as (origin, _),
+            _proxy(origin, save_dir=tmp) as (port, _),
+        ):
+            with _response(port, "POST", "/generate", body=BODY) as response:
+                self.assertEqual(response.read(), wire)
+            status, _ = self.status(port, events=1)
+            self.assertEqual(status["recent_events"][0]["dialect"], "sglang-native")
+            self.assertEqual(status["recent_events"][0]["p0_breaches"], 0)
+            trace = next(Path(tmp).glob("*.trace.jsonl"))
+            summary = strict_json_loads(trace.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertTrue(summary["eof_clean"])
+            self.assertEqual(summary["assembled"]["reported_usage"]["completion_tokens"], 2)
+
+    def test_fallback_replays_body_that_exceeds_in_memory_metadata_budget(self):
+        response_body = FIRST + TERMINAL
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("inferdiff.proxy._REQUEST_METADATA_BYTES", 16),
+            _upstream(lambda h: _reply(h, b"", status=503)) as (primary, primary_requests),
+            _upstream(lambda h: _reply(h, response_body)) as (fallback, fallback_requests),
+            _proxy(primary, fallback_url=fallback, save_dir=tmp) as (port, _),
+        ):
+            with _response(port, "POST", CHAT_PATH, body=BODY) as response:
+                self.assertEqual(response.getheader("X-Inferdiff-Upstream"), "fallback")
+                self.assertEqual(response.read(), response_body)
+            status, _ = self.status(port, events=1)
+            self.assertEqual(status["recent_events"][0]["capture_status"], "limited")
+            self.assertEqual(list(Path(tmp).glob("*.trace.jsonl")), [])
+        self.assertEqual([entry[3] for entry in primary_requests], [BODY])
+        self.assertEqual([entry[3] for entry in fallback_requests], [BODY])
+
+    def test_stream_transport_failure_after_first_byte_keeps_primary(self):
+        def partial(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(FIRST + TERMINAL)))
+            handler.end_headers()
+            handler.wfile.write(FIRST)
+            handler.close_connection = True
+
+        with (
+            _upstream(partial) as (primary, _),
+            _upstream(lambda h: _reply(h, FIRST + TERMINAL)) as (fallback, requests),
+            _proxy(primary, fallback_url=fallback) as (port, _),
+        ):
+            with _response(port, "POST", CHAT_PATH, body=BODY) as response:
+                self.assertEqual(response.getheader("X-Inferdiff-Upstream"), "primary")
+                with self.assertRaises(http.client.IncompleteRead) as error:
+                    response.read()
+                self.assertEqual(error.exception.partial, FIRST)
+            status, _ = self.status(port, events=1)
+            self.assertEqual(status["failovers_total"], 0)
+            self.assertGreater(status["recent_events"][0]["p0_breaches"], 0)
+        self.assertEqual(requests, [])
+
+    def test_server_close_interrupts_downstream_and_upstream_stream_sockets(self):
+        from inferdiff.proxy import create_proxy_server
+
+        upstream_closed = threading.Event()
+
+        def stream(handler):
+            handler.connection.settimeout(2)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(FIRST + TERMINAL)))
+            handler.end_headers()
+            handler.wfile.write(FIRST)
+            try:
+                if not handler.rfile.read(1):
+                    upstream_closed.set()
+            except ConnectionError:
+                upstream_closed.set()
+            except TimeoutError:
+                pass
+            finally:
+                handler.close_connection = True
+
+        with _upstream(stream) as (origin, _):
+            server = create_proxy_server(origin, port=0, timeout=30)
+            with _running(server) as (port, _):
+                with _response(port, "POST", CHAT_PATH, body=BODY) as response:
+                    self.assertEqual(response.read(len(FIRST)), FIRST)
+                    server.shutdown()
+                    server.server_close()
+                    self.assertTrue(upstream_closed.wait(1), "proxy retained its upstream stream socket")
+                    self.assertEqual(server.active, 0)
+                    with self.assertRaises(http.client.IncompleteRead):
+                        response.read()
+
+    def test_downstream_reset_releases_upstream_without_reporting_its_failure(self):
+        release = threading.Event()
+        upstream_closed = threading.Event()
+
+        def stream(handler):
+            handler.connection.settimeout(2)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(FIRST) + 1024 * 1024))
+            handler.end_headers()
+            handler.wfile.write(FIRST)
+            try:
+                if release.wait(3):
+                    handler.wfile.write(FIRST * 256)
+                    if not handler.rfile.read(1):
+                        upstream_closed.set()
+            except ConnectionError:
+                upstream_closed.set()
+            except TimeoutError:
+                pass
+            finally:
+                handler.close_connection = True
+
+        with _upstream(stream) as (origin, _), _proxy(origin, timeout=5) as (port, _):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                    client.sendall(f"GET {CHAT_PATH} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
+                    with http.client.HTTPResponse(client) as response:
+                        response.begin()
+                        self.assertEqual(response.read(len(FIRST)), FIRST)
+                    # Closing with zero linger sends an RST without a sleep.
+                    linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
+                    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            finally:
+                release.set()
+            self.assertTrue(upstream_closed.wait(2), "proxy retained upstream after a downstream reset")
+            status, _ = self.status(port, events=1)
+            event = status["recent_events"][0]
+            self.assertEqual(event.get("capture_status"), "interrupted")
+            self.assertEqual(event["p0_breaches"], 0)
 
     def test_live_breach_forwards_original_bytes_and_saves_auditable_trace(self):
         wire = _breach()

@@ -8,21 +8,23 @@ import http.client
 import http.server
 import ipaddress
 import json
-import math
 import re
 import socket
 import statistics
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import zlib
 from collections import deque
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
+from itertools import chain
 from pathlib import Path
 from urllib.parse import SplitResult, quote_plus, unquote, unquote_plus, urlsplit
 
-from ._urls import RecorderError, validate_url
+from ._http_server import ManagedHTTPServer
+from ._urls import RecorderError, validate_socket_timeout, validate_url
 from .detectors import Finding, audit_trace
 from .dialects import detect_dialect
 from .exporter import _md_code_span
@@ -62,7 +64,8 @@ _HOP_HEADERS = {
     "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade",
 }
-_STREAM_TYPES = {"text/event-stream", "application/x-ndjson", "application/ndjson"}
+_NDJSON_TYPES = {"application/x-ndjson", "application/ndjson"}
+_STREAM_TYPES = {"text/event-stream"} | _NDJSON_TYPES
 _SSE_PREFIXES = (b"data:", b"event:", b"id:", b"retry:", b":")
 _DETECTORS = {"D1", "D2", "D3", "D4"}
 _FINDING_DESCRIPTIONS = {
@@ -73,6 +76,9 @@ _FINDING_DESCRIPTIONS = {
 }
 _RECENT_EVENT_LIMIT = 100
 _FRAME_LIMIT = 200
+_CAPTURE_BYTES = 16 * 1024 * 1024
+_CAPTURE_FRAMES = 32_768
+_REQUEST_METADATA_BYTES = 4 * 1024 * 1024
 _FINDINGS_PER_DETECTOR = 25
 _DASHBOARD_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
 _UI_ROOT = "/_inferdiff"
@@ -84,6 +90,7 @@ _UI_ROUTES = _UI_PAGES | {_UI_STATUS, _UI_CLEAR}
 _READ_SIZE = 8192
 _RETRYABLE_STATUSES = {429, 502, 503, 504}
 _UPSTREAM_HEADER = "X-Inferdiff-Upstream"
+_API_KEY_HEADERS = {"api-key", "api_key", "x-api-key", "x-goog-api-key"}
 _URL_QUERY = re.compile(r"((?:https?://|(?<![\w/:])/)[^\s<>\"'\\?#]+)\?[^\s<>\"'\\#]+", re.IGNORECASE)
 _PATH_SUFFIX = re.compile(r"[?#]|%(?:25)*(?:3f|23)", re.IGNORECASE)
 
@@ -172,7 +179,7 @@ def _fallback_auth(headers: list[tuple[str, str]], query: str, key: str) -> str:
         if name.lower() == "authorization":
             parts = value.split(None, 1)
             key_value = f"{parts[0]} {key}" if len(parts) == 2 else key
-        elif name.lower() in {"x-api-key", "x-goog-api-key", "api-key"}:
+        elif name.lower() in _API_KEY_HEADERS:
             key_value = key
         else:
             continue
@@ -181,7 +188,7 @@ def _fallback_auth(headers: list[tuple[str, str]], query: str, key: str) -> str:
     fields = query.split("&")
     for index, field in enumerate(fields):
         name = field.partition("=")[0]
-        if unquote_plus(name).lower() in {"key", "x-goog-api-key"}:
+        if unquote_plus(name).lower() in _API_KEY_HEADERS | {"key"}:
             fields[index] = f"{name}={quote_plus(key)}"
             replaced = True
     if not replaced:
@@ -251,6 +258,9 @@ class _Capture:
     def __init__(self, path: str, content_type: str, encoding: str, chunked: bool) -> None:
         self.media_type = content_type.partition(";")[0].strip().lower()
         self.detected_dialect = detect_dialect(path, content_type, default="other")
+        self.ndjson = self.media_type in _NDJSON_TYPES
+        if self.ndjson and self.detected_dialect == "other":
+            self.detected_dialect = "ollama-ndjson"
         self.dialect = "openai-chat" if self.detected_dialect == "other" else self.detected_dialect
         self.framer = None
         self.wire: list[WireChunk] = []
@@ -261,6 +271,8 @@ class _Capture:
         self.gzip = encoding in {"gzip", "x-gzip"}
         self.available = True
         self.decoding_clean = True
+        self.limited = False
+        self.decoded_bytes = 0
         if self.streaming or self.sniff:
             if self.gzip:
                 self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -269,21 +281,32 @@ class _Capture:
             elif encoding not in {"", "identity"}:
                 self.available = False
         if self.streaming and self.available:
-            if self.media_type == "text/event-stream":
-                self.framer = SSEFramer()
-            else:
-                self.detected_dialect = self.dialect = "ollama-ndjson"
-                self.framer = NDJSONFramer()
+            self.framer = NDJSONFramer() if self.ndjson else SSEFramer()
 
     def feed(self, data: bytes, now: int) -> None:
-        if not self.available or not (self.streaming or self.sniff) or not self.decoding_clean:
+        if self.limited or not self.available or not (self.streaming or self.sniff) or not self.decoding_clean:
             return
-        if self.decoder is not None:
-            try:
-                data = self._decode(data)
-            except zlib.error:
-                self.decoding_clean = False
-                return
+        try:
+            pieces = (data,) if self.decoder is None else self._decode(data)
+            for piece in pieces:
+                self.decoded_bytes += len(piece)
+                if self.decoded_bytes > _CAPTURE_BYTES:
+                    self._limit()
+                    break
+                self._feed_decoded(piece, now)
+                if self.limited or not (self.sniff or self.streaming):
+                    break
+        except zlib.error:
+            self.decoding_clean = False
+
+    def _limit(self) -> None:
+        self.limited = True
+        self.prefix.clear()
+        self.wire.clear()
+        self.framer = None
+        self.decoder = None
+
+    def _feed_decoded(self, data: bytes, now: int) -> None:
         if self.sniff and self.framer is None:
             self.prefix.extend(data)
             candidate = bytes(self.prefix).removeprefix(b"\xef\xbb\xbf").lstrip()
@@ -300,17 +323,24 @@ class _Capture:
             self.prefix.clear()
         if self.framer is not None:
             self.wire.extend(self.framer.feed(data, now))
+            if len(self.wire) > _CAPTURE_FRAMES:
+                self._limit()
 
-    def _decode(self, data: bytes) -> bytes:
-        if not self.gzip:
-            return self.decoder.decompress(data)
-        pieces = []
-        while data:
+    def _decode(self, data: bytes):
+        while True:
             if self.decoder.eof:
+                if not data:
+                    return
+                if not self.gzip:
+                    self.decoding_clean = False
+                    return
                 self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            pieces.append(self.decoder.decompress(data))
-            data = self.decoder.unused_data
-        return b"".join(pieces)
+            piece = self.decoder.decompress(data, _READ_SIZE)
+            data = self.decoder.unused_data if self.decoder.eof else self.decoder.unconsumed_tail
+            if piece:
+                yield piece
+            if not data and len(piece) < _READ_SIZE:
+                return
 
     def document(self, header: TraceHeader, secrets: list[str], *, start: int, end: int, clean: bool) -> TraceDocument:
         assert self.framer is not None
@@ -333,7 +363,8 @@ class _Capture:
             frames.append(frame)
             prev_ms = frame.t_rel_ms
         clean = clean and self.decoding_clean and (self.decoder is None or self.decoder.eof)
-        summary = assemble_summary(header, frames, total_ms=_elapsed(start, end), socket_eof_clean=clean)
+        summary = assemble_summary(header, frames, total_ms=_elapsed(start, end), socket_eof_clean=clean,
+                                   ndjson=self.ndjson)
         summary.assembled = _scrub_normalized_data(summary.assembled, self.dialect, secrets)
         summary.assembled["content_utf8_bytes"] = safe_utf8_len(summary.assembled["content_text"])
         return TraceDocument(header, frames, summary)
@@ -395,7 +426,9 @@ def _issue_markdown(event: dict) -> str:
         frame = f" at frame {seq}" if seq is not None else ""
         lines.append(f"- **{finding['severity']} {finding['detector_id']}** `{finding['code']}`{frame}. "
                      f"{finding['message']}")
-    if not event["findings"]:
+    if event["capture_status"] is not None:
+        lines.append("No verdict. Capture was incomplete.")
+    elif not event["findings"]:
         lines.append("No D1–D4 findings.")
     elif event["findings_count"] > len(event["findings"]):
         lines.append(f"\n{event['findings_count'] - len(event['findings'])} additional findings omitted.")
@@ -406,7 +439,7 @@ def _json_bytes(data: dict) -> bytes:
     return json.dumps(data, allow_nan=False).encode("utf-8")
 
 
-class ProxyServer(http.server.ThreadingHTTPServer):
+class ProxyServer(ManagedHTTPServer):
     def __init__(
         self, address: tuple[str, int], upstream: SplitResult, *, save_dir: Path | None,
         only_breaches: bool, timeout: float, max_requests: int, no_color: bool, no_ui: bool = False,
@@ -437,6 +470,8 @@ class ProxyServer(http.server.ThreadingHTTPServer):
 
     def handle_error(self, request, client_address) -> None:
         # socketserver's default traceback can include upstream URLs or credentials.
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
         self.log("[PROXY ERROR] Request handler failed")
 
     def log(self, line: str) -> None:
@@ -638,12 +673,16 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             secrets.append(fallback_key)
         start = time.monotonic_ns()
         capture = None
-        endpoint = ""
+        endpoint = None
         header_time = start
         status = 502
         clean = False
         raw_body = bytearray()
+        request_spool = None
+        response_chunks = None
+        first_body_time = None
         response_started = False
+        downstream_aborted = False
         primary_failure_reason = None
         try:
             try:
@@ -655,7 +694,9 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             if request_chunked:
                 # The chunk parser can read ahead. End the downstream connection after this request.
                 self.close_connection = True
-            request_body = self._read_request_body(request_chunked, request_length, raw_body)
+            if fallback is not None:
+                request_spool = tempfile.SpooledTemporaryFile(max_size=_REQUEST_METADATA_BYTES)
+            request_body = self._read_request_body(request_chunked, request_length, raw_body, request_spool)
             with ExitStack() as upstream_io:
                 self._upstream_role = "primary"
                 try:
@@ -667,12 +708,26 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                         raise
                     primary_failure_reason = _primary_failure_reason(error)
                 else:
+                    header_time = time.monotonic_ns()
                     if fallback is not None and response.status in _RETRYABLE_STATUSES:
                         primary_failure_reason = f"HTTP {response.status}"
+                    elif fallback is not None and response.status == 200 and self.command != "HEAD":
+                        chunked, length = _framing(response.headers)
+                        media_type = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+                        if chunked or media_type in _STREAM_TYPES:
+                            chunks = _body_chunks(response.fp, chunked=chunked, length=length)
+                            first = next(chunks)
+                            first_body_time = time.monotonic_ns()
+                            if not first[0] and not first[1]:
+                                primary_failure_reason = "UpstreamBodyIncomplete"
+                            else:
+                                response_chunks = chain((first,), chunks)
 
-                # Only the request is replayed. Commit the chosen response headers
-                # before reading any of its body, and never retry after this block.
-                if fallback is not None and primary_failure_reason is not None:
+                # Only the request is replayed. Commit one set of response headers and never retry after that.
+                if primary_failure_reason is not None:
+                    if self.server.closing:
+                        return
+                    assert fallback is not None and request_spool is not None
                     upstream_io.close()
                     # A connect/write error can leave some of the client body unread.
                     for _ in request_body:
@@ -680,12 +735,14 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                     self._upstream_role = "fallback"
                     self.server.record_failover()
                     upstream = fallback
-                    replay = (raw_body[offset:offset + _READ_SIZE] for offset in range(0, len(raw_body), _READ_SIZE))
+                    request_spool.seek(0)
+                    replay = iter(lambda: request_spool.read(_READ_SIZE), b"")
                     response = self._request_upstream(
                         upstream_io, upstream, target, request_chunked, request_length, replay, fallback_key,
                     )
+                    header_time = time.monotonic_ns()
+                    first_body_time = None
 
-                header_time = time.monotonic_ns()
                 if response.status == 101:
                     self.send_error(status, "Upstream protocol upgrades are unsupported")
                     return
@@ -699,18 +756,23 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                 has_body = self.command != "HEAD" and not (100 <= status < 200 or status in (204, 304))
                 if has_body:
                     upstream_path = _upstream_path(upstream, path)
-                    endpoint = upstream._replace(path="/" if star else upstream_path, query="").geturl()
+                    endpoint = upstream._replace(path="/" if star else upstream_path, query="")
                     capture = _Capture(upstream_path, response.getheader("Content-Type", ""),
                                        response.getheader("Content-Encoding", "").strip().lower(), response_chunked)
                     if capture.streaming:
                         self.server.update_active_streams(1)
                 downstream_chunked = has_body and response_length is None and self.request_version == "HTTP/1.1"
                 response_started = True
-                self._send_headers(response, response_length, downstream_chunked, has_body)
-                if has_body:
-                    clean = self._relay_body(response, response_chunked, response_length, downstream_chunked, capture)
-                else:
-                    clean = True
+                try:
+                    self._send_headers(response, response_length, downstream_chunked, has_body)
+                    if has_body:
+                        if response_chunks is None:
+                            response_chunks = _body_chunks(response.fp, chunked=response_chunked, length=response_length)
+                        clean = self._relay_body(response_chunks, downstream_chunked, capture, first_body_time)
+                    else:
+                        clean = True
+                except OSError:
+                    downstream_aborted = True
         except _IncompleteRequest:
             status = 400
             self.send_error(status, "Incomplete request body")
@@ -719,6 +781,9 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                 status = 502
                 self.send_error(status, "Upstream request failed")
         finally:
+            if request_spool is not None:
+                with suppress(OSError):
+                    request_spool.close()
             failover_used = self._upstream_role == "fallback"
             self._upstream_role = None
             if not clean:
@@ -728,17 +793,24 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             dialect = (capture.detected_dialect if capture is not None
                        else detect_dialect(_upstream_path(upstream, path), default="other"))
             self._complete(capture, endpoint, path, status, start, header_time, clean, secrets, raw_body,
-                           failover_used, primary_failure_reason, dialect)
+                           failover_used, primary_failure_reason, dialect,
+                           downstream_aborted or (not clean and self.server.closing))
 
-    def _read_request_body(self, chunked, length, raw_body):
+    def _read_request_body(self, chunked, length, raw_body, spool):
         for data, clean in _body_chunks(self.rfile, chunked=chunked, length=length or 0):
             if not clean:
                 raise _IncompleteRequest()
             if data:
-                raw_body.extend(data)
+                remaining = _REQUEST_METADATA_BYTES + 1 - len(raw_body)
+                if remaining > 0:
+                    raw_body.extend(data[:remaining])
+                if spool is not None:
+                    spool.write(data)
                 yield data
 
     def _request_upstream(self, stack, upstream, target, chunked, length, body, api_key=None):
+        if self.server.closing:
+            raise ConnectionAbortedError("Proxy listener is closing")
         path, query_sep, query = target.partition("?")
         outgoing_target = _upstream_path(upstream, path)
         outgoing_query = "" if path == "*" else "&".join(part for part in (upstream.query, query) if part)
@@ -760,6 +832,9 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             conn.putheader("Transfer-Encoding", "chunked")
         elif length is not None:
             conn.putheader("Content-Length", str(length))
+        conn.connect()
+        assert conn.sock is not None
+        stack.enter_context(self.server.track_upstream(conn.sock))
         conn.endheaders()
         for data in body:
             conn.send(_encode_chunk(data) if chunked else data)
@@ -783,14 +858,15 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.flush()
 
-    def _relay_body(self, response, chunked, length, downstream_chunked, capture: _Capture) -> bool:
-        for data, clean in _body_chunks(response.fp, chunked=chunked, length=length):
+    def _relay_body(self, chunks, downstream_chunked, capture: _Capture, first_body_time: int | None) -> bool:
+        for data, clean in chunks:
             if not data:
                 if clean and downstream_chunked:
                     self.wfile.write(_encode_chunk(b""))
                     self.wfile.flush()
                 return clean
-            now = time.monotonic_ns()
+            now = first_body_time if first_body_time is not None else time.monotonic_ns()
+            first_body_time = None
             try:
                 self.wfile.write(_encode_chunk(data) if downstream_chunked else data)
                 self.wfile.flush()
@@ -804,32 +880,44 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _complete(
         self, capture, endpoint, path, status, start, header_time, clean, secrets, raw_body,
-        failover_used, primary_failure_reason, dialect,
+        failover_used, primary_failure_reason, dialect, interrupted,
     ) -> None:
         end = time.monotonic_ns()
         event = {"method": "[redacted]", "path": "[redacted]", "status": status, "ttft_ms": None,
                  "total_ms": _elapsed(start, end), "findings_count": 0}
         findings = []
         streaming = capture is not None and capture.streaming
+        metadata_limited = len(raw_body) > _REQUEST_METADATA_BYTES
+        capture_status = None
+        if streaming and interrupted:
+            capture_status = "interrupted"
+        elif streaming and (capture.limited or metadata_limited):
+            capture_status = "limited"
+        elif streaming and capture.framer is None:
+            capture_status = "unavailable"
         if self.server.ui_enabled:
             event.update(id=f"proxy_{uuid.uuid4().hex}", streaming=streaming, frame_count=0, finish_reason=None,
                          terminal_status=None, dialect=capture.dialect if streaming else None, frames=[], findings=[],
-                         failover_used=failover_used, primary_failure_reason=primary_failure_reason)
+                         failover_used=failover_used, primary_failure_reason=primary_failure_reason,
+                         capture_status=capture_status)
         try:
-            body = _request_metadata(raw_body)
+            body = {} if metadata_limited else _request_metadata(raw_body)
             secrets.extend(extract_body_secret_values(body))
             safe_path = _display_path(path, secrets)
             method = _display(self.command, secrets)
             event.update(method=method, path=safe_path)
             line = f"[HTTP {status}] {method} {safe_path}"
-            if streaming and capture.framer is not None:
+            if streaming and capture_status is None:
                 trace_id = event.get("id") or f"proxy_{uuid.uuid4().hex}"
+                assert endpoint is not None
+                url = endpoint._replace(path=_display_path(endpoint.path, secrets)).geturl()
                 header = TraceHeader(
                     trace_id, "proxy", datetime.datetime.now(datetime.timezone.utc).isoformat(), capture.dialect,
-                    {"method": method, "url": _display(endpoint, secrets), "effective_params": scrub_report_data(
+                    {"method": method, "url": _display(url, secrets), "effective_params": scrub_report_data(
                         extract_effective_params(body, capture.dialect), secrets,
                     )},
-                    {"status_code": status, "content_type": capture.media_type, "t_headers_ms": _elapsed(start, header_time)},
+                    {"status_code": status, "content_type": _display(capture.media_type, secrets),
+                     "t_headers_ms": _elapsed(start, header_time)},
                 )
                 doc = capture.document(header, secrets, start=start, end=end, clean=clean)
                 findings = audit_trace(doc, only=_DETECTORS)
@@ -855,9 +943,11 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                         if is_protocol_enum(capture.dialect, field, value):
                             event[field] = value
             elif streaming:
-                line = f"[CAPTURE UNAVAILABLE] {method} {safe_path}"
+                line = f"[CAPTURE {capture_status.upper()}] {method} {safe_path}"
         except (ValueError, TypeError, OverflowError, RecursionError):
             line = "[CAPTURE ERROR] Could not audit request safely"
+            if self.server.ui_enabled and streaming:
+                event["capture_status"] = "unavailable"
         finally:
             self.server.complete(event, streaming, findings, line, dialect=dialect,
                                  upstream="fallback" if failover_used else "primary")
@@ -911,8 +1001,10 @@ def create_proxy_server(
         raise RecorderError("Invalid --metrics-token. Use a nonempty ASCII token without whitespace.")
     if not 0 <= port <= 65535:
         raise RecorderError("Proxy port must be between 0 and 65535.")
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise RecorderError("Proxy timeout must be finite and positive.")
+    try:
+        validate_socket_timeout(timeout)
+    except ValueError as error:
+        raise RecorderError(str(error)) from None
     if max_requests < 0:
         raise RecorderError("Proxy request limit must be nonnegative.")
     directory = Path(save_dir) if save_dir else None

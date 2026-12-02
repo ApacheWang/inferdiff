@@ -192,7 +192,10 @@ const translations = {
     empty: "No requests captured yet.", noMatch: "No requests match this filter.",
     select: "Select a request to inspect its findings and frames.",
     missing: "This event is no longer retained.", detailError: "Could not load this event.",
-    pass: "None", dialect: "Dialect", finish: "Finish reason", terminalStatus: "Stream status",
+    pass: "None", captureLimit: "Capture limit reached. No audit verdict.",
+    captureUnavailable: "Capture unavailable. No audit verdict.",
+    captureInterrupted: "Capture interrupted. No audit verdict.",
+    dialect: "Dialect", finish: "Finish reason", terminalStatus: "Stream status",
     timeline: "Frame arrivals", frame: "Frame",
     arrival: "Arrival", event: "Event", terminal: "Terminal", parseError: "Parse error", bytes: "Bytes",
     tools: (count) => `${count} tool call ${count === 1 ? "delta" : "deltas"}`,
@@ -212,7 +215,10 @@ const translations = {
     empty: "尚未捕获请求。", noMatch: "没有符合此筛选条件的请求。",
     select: "选择请求以查看检测结果和帧。",
     missing: "该事件已不在缓冲区中。", detailError: "无法加载此事件。",
-    pass: "无", dialect: "协议", finish: "结束原因", terminalStatus: "流状态",
+    pass: "无", captureLimit: "已达到捕获上限，无法给出审计结论。",
+    captureUnavailable: "无法捕获流数据，因此没有审计结论。",
+    captureInterrupted: "捕获已中断，无法给出审计结论。",
+    dialect: "协议", finish: "结束原因", terminalStatus: "流状态",
     timeline: "帧到达时间", frame: "帧",
     arrival: "到达时间", event: "事件", terminal: "终止帧", parseError: "解析错误", bytes: "字节",
     tools: (count) => `${count} 个工具调用增量`,
@@ -273,6 +279,10 @@ function showStatus() {
   clearNotice.hidden = !clearFailed;
 }
 
+const captureLabels = {
+  limited: "captureLimit", unavailable: "captureUnavailable", interrupted: "captureInterrupted",
+};
+
 function showRows() {
   const activeId = rows.contains(document.activeElement) ? document.activeElement.closest("tr")?.dataset.id : null;
   const events = status?.recent_events || [];
@@ -293,6 +303,7 @@ function showRows() {
     const badges = element("td");
     if (event.p0_breaches) badges.append(element("span", `P0 × ${event.p0_breaches}`, "p0 badge"));
     if (event.p1_warnings) badges.append(element("span", `P1 × ${event.p1_warnings}`, "p1 badge"));
+    if (event.capture_status) badges.append(element("span", label(captureLabels[event.capture_status]), "muted"));
     if (!badges.hasChildNodes()) badges.append(element("span", "—", "muted"));
     const upstream = element("td", event.status, event.status >= 400 ? "metric p0" : "metric");
     if (event.failover_used) upstream.append(" ", element("span", label("failover"), "failover badge"));
@@ -319,7 +330,8 @@ function showFindings(event) {
   const section = element("section");
   section.append(element("h3", label("findings")));
   if (!findings.length) {
-    section.append(element("p", label("pass"), "muted"));
+    const outcome = captureLabels[event.capture_status] || "pass";
+    section.append(element("p", label(outcome), "muted"));
     return section;
   }
   const list = element("ul", null, "findings");

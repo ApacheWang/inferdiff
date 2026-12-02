@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import socket
 import tempfile
 import threading
 import time
@@ -65,6 +66,8 @@ class TestProxyMetrics(unittest.TestCase):
                     Finding("D2", "CODE", "P2", "")]
         for delay in (0, 50, 75, 250, 5000, 6000, None, float("nan")):
             metrics.record_request("untrusted dialect", "primary", True, findings, delay)
+        for dialect in ("sglang-native", "ollama-ndjson"):
+            metrics.record_request(dialect, "fallback", True, [], None)
         raw = metrics.render(failovers_total=0).decode("utf-8")
         self.assertTrue(raw.endswith("\n"))
         self.assertNotIn("\r", raw)
@@ -87,6 +90,8 @@ class TestProxyMetrics(unittest.TestCase):
         self.assertEqual(samples["inferdiff_proxy_ttft_ms_count"], 6)
         self.assertEqual(samples['inferdiff_proxy_requests_total{dialect="other",upstream="primary"}'], 8)
         self.assertEqual(samples['inferdiff_proxy_findings_total{detector="D1",severity="P0"}'], 8)
+        for dialect in ("sglang-native", "ollama-ndjson"):
+            self.assertEqual(samples[f'inferdiff_proxy_requests_total{{dialect="{dialect}",upstream="fallback"}}'], 1)
 
     def test_headless_metrics_report_live_requests_findings_and_failover_privately(self):
         primary_key = "fixture-primary-secret"
@@ -235,6 +240,27 @@ class TestGrafanaDashboard(unittest.TestCase):
 
 
 class TestWatchMetrics(unittest.TestCase):
+    def test_metrics_listener_closes_client_with_unfinished_headers(self):
+        from inferdiff.watch import _WatchMetricsHandler, _serve_metrics
+
+        accepted = threading.Event()
+        setup = _WatchMetricsHandler.setup
+
+        def signal_accepted(handler):
+            setup(handler)
+            accepted.set()
+
+        with patch.object(_WatchMetricsHandler, "setup", signal_accepted), closing(socket.socket()) as client:
+            client.settimeout(1)
+            with _serve_metrics(0, 0) as listener:
+                client.connect(listener.server_address)
+                client.sendall(b"GET /metrics HTTP/1.1\r\n")
+                self.assertTrue(accepted.wait(1))
+            try:
+                self.assertEqual(client.recv(1), b"")
+            except ConnectionResetError:
+                pass  # Windows can reset a socket closed with unread request data.
+
     def test_textfile_atomically_replaces_previous_cycle_with_numeric_metrics(self):
         with tempfile.TemporaryDirectory() as tmp, _server(False, True) as (origin, requests, _):
             destination = Path(tmp) / "watch.prom"

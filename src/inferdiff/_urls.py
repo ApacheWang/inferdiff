@@ -1,5 +1,7 @@
 """Shared validation for inference and telemetry targets."""
 
+import math
+import socket
 from urllib.parse import SplitResult, unquote_plus, urlsplit
 
 from .redact import has_control_chars
@@ -7,6 +9,17 @@ from .redact import has_control_chars
 
 class RecorderError(RuntimeError):
     """Raised when a target, HTTP request, or streaming response is invalid."""
+
+
+def validate_socket_timeout(timeout: float) -> None:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("--timeout must be a finite number greater than zero.")
+    # Probe the native limit without connecting or relying on a different timer's range.
+    try:
+        with socket.socket() as probe:
+            probe.settimeout(timeout)
+    except OverflowError:
+        raise ValueError("--timeout exceeds the platform socket timeout range.") from None
 
 
 def validate_url(url: str) -> SplitResult:

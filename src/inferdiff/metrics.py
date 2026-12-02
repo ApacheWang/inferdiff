@@ -23,6 +23,8 @@ _DIALECT_NAMES = {
     "openai-responses": "openai-responses",
     "anthropic-messages": "anthropic",
     "gemini-sse": "gemini",
+    "sglang-native": "sglang-native",
+    "ollama-ndjson": "ollama-ndjson",
 }
 _DIALECTS = (*_DIALECT_NAMES.values(), "other")
 _UPSTREAMS = ("primary", "fallback")

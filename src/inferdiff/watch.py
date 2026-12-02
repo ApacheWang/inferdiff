@@ -18,6 +18,8 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import BinaryIO, ContextManager, Iterator, Mapping, Sequence
 
+from ._http_server import ManagedHTTPServer
+from ._urls import validate_socket_timeout
 from .canary import DoctorReport, resolve_api_key, run_doctor, select_doctor_probes
 from .metrics import METRICS_PATH, PROMETHEUS_CONTENT_TYPE, render_watch_metrics, write_prometheus_textfile
 from .recorder import RecorderError, validate_and_merge_headers, validate_url
@@ -33,7 +35,7 @@ class _NoWebhookRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class _WatchMetricsServer(http.server.ThreadingHTTPServer):
+class _WatchMetricsServer(ManagedHTTPServer):
     snapshot: bytes
 
     def handle_error(self, request, client_address) -> None:
@@ -188,8 +190,7 @@ def run_watch(
         raise ValueError("--interval must be a finite nonnegative number.")
     if not math.isfinite(cooldown) or cooldown < 0:
         raise ValueError("--cooldown must be a finite nonnegative number.")
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("--timeout must be a finite number greater than zero.")
+    validate_socket_timeout(timeout)
     if max_runs < 0:
         raise ValueError("--max-runs must be a nonnegative integer.")
     if metrics_port is not None and not 0 <= metrics_port <= 65535:
@@ -235,8 +236,6 @@ def run_watch(
                 except RecorderError:
                     report = None
                     observed = {}
-                except OverflowError:
-                    raise ValueError("--timeout exceeds the platform socket timeout range.") from None
 
                 checks = {probe: observed.get(probe, "ERROR") for probe in probes}
                 failed = [f"{probe} {status}" for probe, status in checks.items() if status in _UNHEALTHY]

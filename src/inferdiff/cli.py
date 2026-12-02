@@ -49,12 +49,12 @@ from .probes import CompositeBackendProbe, LinuxProcIoProbe, LmcacheMpProbe, Moo
 from .proxy import create_proxy_server
 from .recorder import RecorderError, record_stream, validate_and_merge_headers, validate_url
 from .redact import (
-    extract_body_secret_values,
     extract_header_secret_values,
     extract_url_secret_values,
     sanitize_url_for_export,
     scrub_report_data,
     scrub_report_text,
+    trace_report_secrets,
 )
 from .replay import render_replay_terminal, run_replay
 from .schema import (
@@ -70,6 +70,8 @@ from .schema import (
 )
 from .watch import run_watch
 from .waterfall import render_audit_html, render_diff_html, render_doctor_html, render_replay_html
+
+_MAX_BADGE_INPUT_BYTES = 8 * 1024 * 1024
 
 
 def _configure_stdio() -> None:
@@ -119,17 +121,6 @@ def _render_json(payload: Any, known_secrets: Sequence[str], *, indent: int | No
                       separators=separators, allow_nan=False) + "\n"
 
 
-def _trace_report_secrets(doc: TraceDocument) -> list[str]:
-    request = doc.header.request
-    secrets = extract_url_secret_values(request.get("url") or "")
-    for metadata in (request, doc.header.response_meta):
-        for name in ("headers", "headers_redacted"):
-            headers = metadata.get(name)
-            if isinstance(headers, dict):
-                secrets.extend(extract_header_secret_values(headers, min_length=1))
-    return secrets + extract_body_secret_values(request.get("body"))
-
-
 def _live_report_secrets(url: str, headers: Mapping[str, str], api_key: str | None = None) -> list[str]:
     secrets = extract_url_secret_values(url) + extract_header_secret_values(headers, min_length=1)
     key = resolve_api_key(api_key)
@@ -164,7 +155,7 @@ def _parse_headers(raw_headers: Optional[Sequence[str]]) -> Dict[str, str]:
 def _load_request_bodies(source: str, *, allow_jsonl: bool = False) -> List[Dict[str, Any]]:
     """Load a single JSON request object (or multi-line JSONL request suite when allow_jsonl=True)."""
     if source in ("-", "@-"):
-        text = sys.stdin.read()
+        text = sys.stdin.buffer.read().decode("utf-8-sig") if hasattr(sys.stdin, "buffer") else sys.stdin.read()
     else:
         p = Path(source)
         if not p.exists():
@@ -254,7 +245,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     evidence.extend(path for result in report.results for path in result.trace_paths)
     _validate_output_paths(paths, evidence)
     if args.html:
-        _write_text_file(args.html, render_doctor_html(report))
+        _write_text_file(args.html, render_doctor_html(report, known_secrets=known_secrets))
     if args.out_sarif or args.out_junit:
         _write_ci_reports(args, canary_cases(report), known_secrets)
     if args.json:
@@ -267,14 +258,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_badge(args: argparse.Namespace) -> int:
+    limit = _MAX_BADGE_INPUT_BYTES
     try:
         if args.summary != "-":
-            raw = Path(args.summary).read_text(encoding="utf-8")
+            with Path(args.summary).open("rb") as source:
+                raw = source.read(limit + 1)
         elif hasattr(sys.stdin, "buffer"):
-            raw = sys.stdin.buffer.read().decode("utf-8")
+            raw = sys.stdin.buffer.read(limit + 1)
         else:
-            raw = sys.stdin.read()
-        summary = strict_json_loads(raw.removeprefix("\ufeff"))
+            raw = sys.stdin.read(limit + 1).encode("utf-8")
+    except (OSError, ValueError):
+        raise ValueError("Badge input must be readable UTF-8 doctor summary JSON.") from None
+    if len(raw) > limit:
+        raise ValueError(f"Badge input exceeds the {limit:,}-byte limit.")
+    try:
+        summary = strict_json_loads(raw.decode("utf-8-sig"))
     except (OSError, RecursionError, ValueError):
         raise ValueError("Badge input must be readable UTF-8 doctor summary JSON.") from None
 
@@ -431,7 +429,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if args.html and doc is None:
         raise ValueError("An HTML waterfall requires a recorded trace.")
     try:
-        metadata = trace_report_metadata(doc, _trace_report_secrets(doc)) if args.json and doc is not None else {}
+        metadata = trace_report_metadata(doc, trace_report_secrets(doc)) if args.json and doc is not None else {}
     except (RecursionError, TypeError):
         raise ValueError("Invalid metadata in the recorded trace.") from None
     try:
@@ -459,7 +457,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     outputs = (json_path, args.out_sarif, args.out_junit, args.out_html)
     report = run_replay(args.path, baseline=args.baseline, strict=args.strict)
     known_secrets = [secret for trace in (*report.traces, *report.baseline_traces)
-                     for secret in _trace_report_secrets(trace.doc)]
+                     for secret in trace_report_secrets(trace.doc)]
     try:
         _validate_output_paths(outputs, report.input_paths)
         if json_path or args.out_json == "-":
@@ -497,9 +495,9 @@ def _write_diff_outputs(
     args: argparse.Namespace, before: TraceDocument, after: TraceDocument, report: DiffReport,
     known_secrets: Sequence[str] = (),
 ) -> int:
-    secrets = [*known_secrets, *_trace_report_secrets(before), *_trace_report_secrets(after)]
+    secrets = [*known_secrets, *trace_report_secrets(before), *trace_report_secrets(after)]
     if args.html:
-        _write_text_file(args.html, render_diff_html(before, after, report))
+        _write_text_file(args.html, render_diff_html(before, after, report, known_secrets=secrets))
     if getattr(args, "out_sarif", None) or args.out_junit:
         _write_ci_reports(args, diff_cases(after, report, ignore_timing=args.ignore_timing), secrets)
     if args.json:
@@ -677,7 +675,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         elif args.format == "html":
             rendered = render_diff_html(before, after, report, include_body=args.include_body, include_wire=args.include_wire)
         else:
-            secrets = _trace_report_secrets(before) + _trace_report_secrets(after)
+            secrets = trace_report_secrets(before) + trace_report_secrets(after)
             rendered = _render_json(report.to_dict(include_wire=args.include_wire), secrets, indent=2)
     else:
         findings = audit_trace(before)
@@ -702,7 +700,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
                 include_wire=args.include_wire,
             )
             rendered = _render_json({**safe, "findings": [f.to_dict() for f in findings], "exit_code": rc},
-                                    _trace_report_secrets(before), indent=2)
+                                    trace_report_secrets(before), indent=2)
 
     if args.out:
         _write_text_file(args.out, rendered)

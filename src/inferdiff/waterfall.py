@@ -13,7 +13,7 @@ from .canary import DoctorReport, ProbeResult
 from .detectors import D6, D7, D8, Finding
 from .differ import DiffReport
 from .exporter import _safe_frame_summary, _sanitized_curl_lines, _strip_controls_and_newlines
-from .redact import redact_secret_text, scrub_report_text
+from .redact import extract_url_secret_values, scrub_report_text, trace_report_secrets
 from .replay import ReplayBreach, ReplayReport
 from .schema import TraceDocument, TraceFrame, frame_has_effective_payload, is_finite_number
 
@@ -175,6 +175,7 @@ def _fold_frames_for_svg(
     threshold: int = FOLD_THRESHOLD_FRAMES,
     max_segments: int = 240,
     include_wire: bool = False,
+    known_secrets: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     """Build renderable SVG segment descriptors with adaptive folding and hard per-lane cap."""
     frames = doc.frames
@@ -213,9 +214,9 @@ def _fold_frames_for_svg(
             start_ms = max(0.0, f.t_rel_ms - f.dt_ms)
             has_fffd = "\ufffd" in ((f.norm or {}).get("text_delta") or "")
             detail = (
-                redact_secret_text(f.raw_wire)
+                scrub_report_text(f.raw_wire, known_secrets)
                 if include_wire
-                else _safe_frame_summary(doc, f.seq)
+                else _safe_frame_summary(doc, f.seq, known_secrets=known_secrets)
             )
             segments.append(
                 {
@@ -276,6 +277,7 @@ def _render_lane_svg_elements(
     max_segments: int = 240,
     wire_cap: int = 160,
     include_wire: bool = False,
+    known_secrets: Sequence[str] = (),
     svg_w: int = 1120,
     left_pad: int = 190,
     right_pad: int = 24,
@@ -292,11 +294,12 @@ def _render_lane_svg_elements(
         threshold=fold_threshold,
         max_segments=max_segments,
         include_wire=include_wire,
+        known_secrets=known_secrets,
     )
     parts: List[str] = []
     parts.append(
         f'<text x="8" y="{y_top + 16}" fill="#cbd5e1" font-size="11" font-family="ui-monospace,Consolas,monospace">'
-        f'{_esc(_strip_controls_and_newlines(redact_secret_text(label)), 24)}</text>'
+        f'{_esc(_strip_controls_and_newlines(label), 24)}</text>'
     )
     parts.append(
         f'<rect x="{left_pad}" y="{y_top}" width="{plot_w}" height="{bar_h}" rx="4" fill="#1e293b" stroke="#334155" stroke-width="1"/>'
@@ -362,8 +365,8 @@ def _svg_defs() -> str:
 
 
 def _highlight_diff_text(a: str, b: str) -> Tuple[str, str]:
-    sa = _strip_controls_and_newlines(redact_secret_text(a))[:280]
-    sb = _strip_controls_and_newlines(redact_secret_text(b))[:280]
+    sa = _strip_controls_and_newlines(a)[:280]
+    sb = _strip_controls_and_newlines(b)[:280]
     lim = min(len(sa), len(sb))
     k = 0
     while k < lim and sa[k] == sb[k]:
@@ -520,7 +523,7 @@ def _backend_probe_cards(bp: dict[str, Any]) -> str:
     return f'<div class="probe-cards">{"".join(cards)}</div>' if cards else ""
 
 
-def _storage_findings_html(findings: Sequence[Finding]) -> str:
+def _storage_findings_html(findings: Sequence[Finding], known_secrets: Sequence[str] = ()) -> str:
     storage = [finding for finding in findings if finding.detector_id in _STORAGE_DETECTORS]
     if not storage:
         return ""
@@ -535,7 +538,7 @@ def _storage_findings_html(findings: Sequence[Finding]) -> str:
             ])
         rows.append(
             f'<li>{badge} <strong>{_STORAGE_DETECTORS[finding.detector_id]}</strong> '
-            f'{_esc(scrub_report_text(finding.message), 260)}{ttft}</li>'
+            f'{_esc(scrub_report_text(finding.message, known_secrets), 260)}{ttft}</li>'
         )
     return f'<ul class="storage-findings">{"".join(rows)}</ul>'
 
@@ -669,11 +672,11 @@ def _legend_html() -> str:
     ) + "</div>"
 
 
-def _safe_model_label(doc: TraceDocument) -> str:
+def _safe_model_label(doc: TraceDocument, known_secrets: Sequence[str]) -> str:
     raw = (doc.header.request.get("effective_params") or {}).get("model")
     if not isinstance(raw, str) or not raw.strip():
         return "unknown"
-    return _strip_controls_and_newlines(redact_secret_text(raw))[:48]
+    return _strip_controls_and_newlines(scrub_report_text(raw, known_secrets))[:48]
 
 
 def render_diff_html(
@@ -683,8 +686,12 @@ def render_diff_html(
     *,
     include_body: bool = False,
     include_wire: bool = False,
+    known_secrets: Sequence[str] = (),
 ) -> str:
     """Render a dual-lane single-file HTML5 + SVG frame waterfall report for `diff` / `compare`."""
+    secrets = [*known_secrets, *trace_report_secrets(before), *trace_report_secrets(after)]
+    before_label = scrub_report_text(report.before_label, secrets)
+    after_label = scrub_report_text(report.after_label, secrets)
     all_f = report.after_findings + report.pair_findings
     if report.exit_code == 2:
         b_cls = "b-red"
@@ -697,7 +704,7 @@ def render_diff_html(
         verdict = "EXIT 0 · PASS"
 
     st = report.summary_table
-    model = _safe_model_label(after)
+    model = _safe_model_label(after, secrets)
     a_asm = after.summary.assembled
     tools = a_asm.get("tool_calls") or []
     json_ok = all(tc.get("json_valid") is True for tc in tools) if tools else True
@@ -708,7 +715,7 @@ def render_diff_html(
         if (cards := _trace_storage_cards(doc))
     )
     probe_kpi = _backend_probe_kpi(storage_cards, all_f)
-    storage = _storage_section_html(_storage_findings_html(all_f) + storage_cards)
+    storage = _storage_section_html(_storage_findings_html(all_f, secrets) + storage_cards)
 
     kpis = "".join(
         [
@@ -743,16 +750,16 @@ def render_diff_html(
     if report.first_divergence:
         d = report.first_divergence
         if include_wire:
-            b_txt = d.before_raw_wire or "null"
-            a_txt = d.after_raw_wire or "null"
+            b_txt = scrub_report_text(d.before_raw_wire or "null", secrets)
+            a_txt = scrub_report_text(d.after_raw_wire or "null", secrets)
         else:
-            b_txt = _safe_frame_summary(before, d.before_seq)
-            a_txt = _safe_frame_summary(after, d.after_seq)
+            b_txt = _safe_frame_summary(before, d.before_seq, known_secrets=secrets)
+            a_txt = _safe_frame_summary(after, d.after_seq, known_secrets=secrets)
         hl_b, hl_a = _highlight_diff_text(b_txt, a_txt)
         mode_note = "Raw wire (redacted)" if include_wire else "Structured frame summary (pass --include-wire for raw wire)"
         insp = (
             f'<div class="sec"><div class="sec-h"><h2>First-Divergence Inspector [{_esc(d.category, 24)}]</h2>'
-            f'<span class="pill">{_esc(_strip_controls_and_newlines(d.detail), 120)}</span></div>'
+            f'<span class="pill">{_esc(_strip_controls_and_newlines(scrub_report_text(d.detail, secrets)), 120)}</span></div>'
             f'<div class="split">'
             f'<div><div class="kpi-t">Baseline Frame #{d.before_seq} (+{d.before_t_rel_ms} ms) · {_esc(mode_note, 64)}</div><pre class="code">{hl_b}</pre></div>'
             f'<div><div class="kpi-t">Target Frame #{d.after_seq} (+{d.after_t_rel_ms} ms) · {_esc(mode_note, 64)}</div><pre class="code">{hl_a}</pre></div>'
@@ -761,7 +768,7 @@ def render_diff_html(
             f'<pre id="click-wire" class="code">Click any frame bar in the waterfall above to inspect its frame summary.</pre>'
             f'<div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px"><span class="kpi-t">Sanitized curl reproducer</span>'
             f'<button id="btn-copy" class="btn" type="button">Copy curl</button></div>'
-            f'<pre id="curl-box" class="code">{_esc(chr(10).join(_sanitized_curl_lines(after, include_body=include_body)), 600)}</pre>'
+            f'<pre id="curl-box" class="code">{_esc(chr(10).join(_sanitized_curl_lines(after, include_body=include_body, known_secrets=secrets)), 600)}</pre>'
             f"</details></div>"
         )
     else:
@@ -770,15 +777,15 @@ def render_diff_html(
             '<pre id="click-wire" class="code">No semantic divergence detected. Click any frame bar above to inspect its summary.</pre></div>'
         )
 
-    title = f"inferdiff diff · {_strip_controls_and_newlines(report.before_label)[:32]} vs {_strip_controls_and_newlines(report.after_label)[:32]}"
+    title = f"inferdiff diff · {_strip_controls_and_newlines(before_label)[:32]} vs {_strip_controls_and_newlines(after_label)[:32]}"
 
     def _assemble(thresh: int, max_segs: int, wcap: int) -> str:
         def _dual_svg(svg_id: str, normalized: bool, hidden: bool, cap: int) -> str:
             l1, x1 = _render_lane_svg_elements(
-                "Baseline", report.before_label, before, 14, max_ms=max_ms, normalized=normalized, divergence_seq=b_div_seq, lane_alert=False, fold_threshold=thresh, max_segments=max_segs, wire_cap=cap, include_wire=include_wire
+                "Baseline", before_label, before, 14, max_ms=max_ms, normalized=normalized, divergence_seq=b_div_seq, lane_alert=False, fold_threshold=thresh, max_segments=max_segs, wire_cap=cap, include_wire=include_wire, known_secrets=secrets
             )
             l2, x2 = _render_lane_svg_elements(
-                "Target", report.after_label, after, 54, max_ms=max_ms, normalized=normalized, divergence_seq=a_div_seq, lane_alert=(report.exit_code == 2), fold_threshold=thresh, max_segments=max_segs, wire_cap=cap, include_wire=include_wire
+                "Target", after_label, after, 54, max_ms=max_ms, normalized=normalized, divergence_seq=a_div_seq, lane_alert=(report.exit_code == 2), fold_threshold=thresh, max_segments=max_segs, wire_cap=cap, include_wire=include_wire, known_secrets=secrets
             )
             cross = ""
             if x1 is not None and x2 is not None:
@@ -801,7 +808,7 @@ def render_diff_html(
             f'<div class="hero"><div class="top"><div><span class="badge {b_cls}">{_esc(verdict, 80)}</span> '
             f'<span class="pill">{_esc(report.before_dialect)} → {_esc(report.after_dialect)}</span> '
             f'<span class="pill">model: {_esc(model, 48)}</span></div>'
-            f'<div class="pill">{_esc(report.before_label, 36)} vs {_esc(report.after_label, 36)}</div></div>'
+            f'<div class="pill">{_esc(before_label, 36)} vs {_esc(after_label, 36)}</div></div>'
             f'<div class="kpis">{kpis}</div></div>'
             f'<div class="sec"><div class="sec-h"><h2>Dual-Lane Frame Waterfall (Hover for timing, click to inspect)</h2>'
             f'<div><button id="btn-abs" class="btn on" type="button">Absolute ms</button> '
@@ -825,6 +832,8 @@ def render_audit_html(
     include_wire: bool = False,
 ) -> str:
     """Render a single-lane airgap-safe HTML5 + SVG waterfall report for `audit`."""
+    secrets = trace_report_secrets(doc)
+    label = scrub_report_text(doc.header.label or doc.header.dialect, secrets)
     has_p0 = any(f.severity == "P0" for f in findings)
     has_p1 = any(f.severity == "P1" for f in findings)
     b_cls = "b-red" if has_p0 else "b-amb" if has_p1 else "b-slt" if findings else "b-grn"
@@ -833,20 +842,22 @@ def render_audit_html(
     asm = doc.summary.assembled
     t = doc.summary.timing
     u = asm.get("reported_usage") or {}
-    model = _safe_model_label(doc)
+    model = _safe_model_label(doc, secrets)
     tools = asm.get("tool_calls") or []
     json_ok = all(tc.get("json_valid") is True for tc in tools) if tools else True
     has_fffd = "\ufffd" in (asm.get("content_text") or "")
     storage_cards = _trace_storage_cards(doc)
     probe_kpi = _backend_probe_kpi(storage_cards, findings)
-    storage = _storage_section_html(_storage_findings_html(findings) + storage_cards)
+    storage = _storage_section_html(_storage_findings_html(findings, secrets) + storage_cards)
+    finish_reason = _strip_controls_and_newlines(scrub_report_text(str(asm.get("finish_reason")), secrets))[:24]
+    terminal_status = _strip_controls_and_newlines(scrub_report_text(str(asm.get("terminal_status")), secrets))[:24]
 
     kpis = "".join(
         [
             _kpi_card("TTFF / Effective TTFT", f"{t.get('ttff_ms')} / {t.get('ttft_effective_ms')} ms", f"headers: {t.get('t_headers_ms')} ms"),
             _kpi_card("Total / Clean EOF", f"{t.get('total_ms')} ms", f"eof_clean={doc.summary.eof_clean}"),
             _kpi_card("Tokens vs Frames", f"{u.get('completion_tokens')} tok", f"{doc.summary.total_frames} frames ({asm.get('content_utf8_bytes')} B)"),
-            _kpi_card("JSON / UTF-8", "FAIL" if (not json_ok or has_fffd) else "OK", f"finish={_strip_controls_and_newlines(asm.get('finish_reason'))[:24]}/{_strip_controls_and_newlines(asm.get('terminal_status'))[:24]}"),
+            _kpi_card("JSON / UTF-8", "FAIL" if (not json_ok or has_fffd) else "OK", f"finish={finish_reason}/{terminal_status}"),
             probe_kpi,
         ]
     )
@@ -857,17 +868,17 @@ def render_audit_html(
     f_rows = "".join(
         f'<tr><td>{_badge(f.severity, _SEVERITY_BADGES.get(f.severity, "b-slt"))}</td>'
         f"<td><code>{_esc(f.detector_id, 8)}</code></td><td>{_esc(f.code, 48)}</td><td>#{f.frame_seq}</td>"
-        f"<td>{_esc(_strip_controls_and_newlines(redact_secret_text(f.message)), 160)}</td></tr>"
+        f"<td>{_esc(_strip_controls_and_newlines(scrub_report_text(f.message, secrets)), 160)}</td></tr>"
         for f in capped_findings
     ) or "<tr><td colspan='5'>No silent protocol breaches detected (D1-D4).</td></tr>"
     if len(findings) > MAX_FINDING_ROWS:
         f_rows += f"<tr><td colspan='5'>... {len(findings) - MAX_FINDING_ROWS} additional finding(s) omitted for 80 KiB budget.</td></tr>"
 
-    title = f"inferdiff audit · {_strip_controls_and_newlines(doc.header.label or doc.header.dialect)[:48]}"
+    title = f"inferdiff audit · {_strip_controls_and_newlines(label)[:48]}"
 
     def _assemble(thresh: int, max_segs: int, wcap: int) -> str:
         lane_svg, _ = _render_lane_svg_elements(
-            "Target", doc.header.label or doc.header.dialect, doc, 14, max_ms=max_ms, normalized=False, divergence_seq=div_seq, lane_alert=has_p0, fold_threshold=thresh, max_segments=max_segs, wire_cap=wcap, include_wire=include_wire
+            "Target", label, doc, 14, max_ms=max_ms, normalized=False, divergence_seq=div_seq, lane_alert=has_p0, fold_threshold=thresh, max_segments=max_segs, wire_cap=wcap, include_wire=include_wire, known_secrets=secrets
         )
         svg = (
             f'<svg id="svg-abs" viewBox="0 0 1120 58" xmlns="http://www.w3.org/2000/svg">{_svg_defs()}{lane_svg}'
@@ -882,7 +893,7 @@ def render_audit_html(
             f"<table><thead><tr><th>Sev</th><th>ID</th><th>Rule</th><th>Frame</th><th>Evidence</th></tr></thead><tbody>{f_rows}</tbody></table>"
             f'<pre id="click-wire" class="code" style="margin-top:8px">Click any frame bar above to inspect its summary.</pre>'
             f'<details style="margin-top:8px"><summary>Minimal sanitized curl reproducer</summary>'
-            f'<pre id="curl-box" class="code">{_esc(chr(10).join(_sanitized_curl_lines(doc, include_body=include_body)), 600)}</pre></details></div>'
+            f'<pre id="curl-box" class="code">{_esc(chr(10).join(_sanitized_curl_lines(doc, include_body=include_body, known_secrets=secrets)), 600)}</pre></details></div>'
         )
         return _wrap_html_document(title, body)
 
@@ -927,21 +938,21 @@ def render_replay_html(report: ReplayReport, *, known_secrets: Sequence[str] = (
     return _wrap_html_document("inferdiff replay", "".join(sections))
 
 
-def _doctor_protocol_html(result: ProbeResult) -> tuple[str, str]:
+def _doctor_protocol_html(result: ProbeResult, known_secrets: Sequence[str]) -> tuple[str, str]:
     spec = _PROTOCOL_METRICS.get(result.probe_id)
     if not spec:
         return "", ""
     label, reason_label, reason_key, fields = spec
     reason = result.details.get(reason_key)
-    metrics = [(reason_label, scrub_report_text(reason) if isinstance(reason, str) else "")]
+    metrics = [(reason_label, scrub_report_text(reason, known_secrets) if isinstance(reason, str) else "")]
     metrics.extend((title, _probe_metric(result.details.get(key))) for title, key in fields)
     return f'<br><span class="pill protocol">{label}</span>', _metric_list(metrics)
 
 
-def _doctor_storage_html(report: DoctorReport) -> str:
+def _doctor_storage_html(report: DoctorReport, known_secrets: Sequence[str]) -> str:
     groups = []
     for result in report.results:
-        findings = _storage_findings_html(result.findings)
+        findings = _storage_findings_html(result.findings, known_secrets)
         cards = []
         for index, doc in enumerate(result.traces, start=1):
             if rendered := _trace_storage_cards(doc):
@@ -954,8 +965,16 @@ def _doctor_storage_html(report: DoctorReport) -> str:
     return _storage_section_html("".join(groups))
 
 
-def render_doctor_html(report: DoctorReport, *, include_wire: bool = False) -> str:
+def render_doctor_html(report: DoctorReport, *, include_wire: bool = False,
+                       known_secrets: Sequence[str] = ()) -> str:
     """Render the Doctor Health Scorecard and multi-lane SVG frame waterfalls."""
+    secrets = [*known_secrets, *extract_url_secret_values(report.target_url),
+               *extract_url_secret_values(report.chat_url)]
+    for result in report.results:
+        for trace in result.traces:
+            secrets.extend(trace_report_secrets(trace))
+    model = scrub_report_text(report.model, secrets)
+    target_url = scrub_report_text(report.target_url, secrets)
     b_cls = "b-red" if report.grade == "F" else ("b-amb" if report.warning_count > 0 else "b-grn")
     verdict = f"DOCTOR GRADE: {report.grade} · EXIT {report.exit_code}"
     tok_str = f"{report.total_tokens:,} tok" if report.total_tokens is not None else "unknown"
@@ -968,7 +987,7 @@ def render_doctor_html(report: DoctorReport, *, include_wire: bool = False) -> s
             _kpi_card("P0 Protocol Breaches", str(report.p0_count), f"{report.error_count} errors, {report.warning_count} warnings"),
             _kpi_card("Total Canary Cost", tok_str, f"profile: {report.profile}"),
             _kpi_card("Total Latency", f"{tot_ms:.0f} ms", f"dialect: {report.dialect}"),
-            _kpi_card("Target Endpoint", redact_secret_text(report.model)[:22], redact_secret_text(report.target_url)[:36]),
+            _kpi_card("Target Endpoint", model[:22], target_url[:36]),
         ]
     )
 
@@ -983,33 +1002,33 @@ def render_doctor_html(report: DoctorReport, *, include_wire: bool = False) -> s
     rows: List[str] = []
     for r in report.results:
         status = _badge(r.status, st_badge.get(r.status, "b-slt"))
-        protocol, metrics = _doctor_protocol_html(r)
+        protocol, metrics = _doctor_protocol_html(r, secrets)
         tok = str(r.tokens_used) if r.tokens_used is not None else "unknown"
         ref_html = _safe_anchor(r.reference_url, "Docs" if protocol else "anchor")
         wire_snippet = ""
         if r.traces and r.traces[-1].frames:
             doc_last = r.traces[-1]
             snip = (
-                redact_secret_text(doc_last.frames[-1].raw_wire)[:180]
+                scrub_report_text(doc_last.frames[-1].raw_wire, secrets)[:180]
                 if include_wire
-                else _safe_frame_summary(doc_last, doc_last.frames[-1].seq)
+                else _safe_frame_summary(doc_last, doc_last.frames[-1].seq, known_secrets=secrets)
             )
             wire_snippet = f'<details><summary>frame</summary><pre class="code">{_esc(_strip_controls_and_newlines(snip), 180)}</pre></details>'
         rows.append(
             f"<tr><td>{status}</td>"
             f"<td><code>{_esc(r.probe_id, 8)}</code> {_esc(r.code, 40)}{protocol}</td>"
             f"<td>{r.duration_ms:.0f} ms</td><td>{r.total_frames}</td><td>{_esc(tok, 16)}</td>"
-            f"<td>{_esc(_strip_controls_and_newlines(redact_secret_text(r.summary)), 150)}"
+            f"<td>{_esc(_strip_controls_and_newlines(scrub_report_text(r.summary, secrets)), 150)}"
             f"{metrics}{wire_snippet}</td><td>{ref_html}</td></tr>"
         )
 
-    title = f"inferdiff doctor · {redact_secret_text(report.model)[:36]} (Grade {report.grade})"
+    title = f"inferdiff doctor · {model[:36]} (Grade {report.grade})"
     matrix = (
         '<div class="sec canary-matrix"><div class="sec-h"><h2>Endpoint &amp; Relay Canary Matrix</h2></div>'
         "<table><thead><tr><th>Status</th><th>Probe</th><th>Time</th><th>Frames</th><th>Tokens</th>"
         f"<th>Verdict &amp; Evidence</th><th>Ref</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
     )
-    storage = _doctor_storage_html(report)
+    storage = _doctor_storage_html(report, secrets)
 
     def _assemble(thresh: int, max_segs: int, wcap: int) -> str:
         per_lane_cap = max(8, max_segs // max(1, len(traced_lanes)))
@@ -1017,8 +1036,8 @@ def render_doctor_html(report: DoctorReport, *, include_wire: bool = False) -> s
         lanes_norm: List[str] = []
         for idx, (lbl, doc, is_fail) in enumerate(traced_lanes):
             y = 12 + idx * 34
-            s_a, _ = _render_lane_svg_elements(lbl, lbl, doc, y, max_ms=max_ms, normalized=False, divergence_seq=None, lane_alert=is_fail, fold_threshold=thresh, max_segments=per_lane_cap, wire_cap=wcap, include_wire=include_wire)
-            s_n, _ = _render_lane_svg_elements(lbl, lbl, doc, y, max_ms=max_ms, normalized=True, divergence_seq=None, lane_alert=is_fail, fold_threshold=thresh, max_segments=per_lane_cap, wire_cap=0, include_wire=include_wire)
+            s_a, _ = _render_lane_svg_elements(lbl, lbl, doc, y, max_ms=max_ms, normalized=False, divergence_seq=None, lane_alert=is_fail, fold_threshold=thresh, max_segments=per_lane_cap, wire_cap=wcap, include_wire=include_wire, known_secrets=secrets)
+            s_n, _ = _render_lane_svg_elements(lbl, lbl, doc, y, max_ms=max_ms, normalized=True, divergence_seq=None, lane_alert=is_fail, fold_threshold=thresh, max_segments=per_lane_cap, wire_cap=0, include_wire=include_wire, known_secrets=secrets)
             lanes_abs.append(s_a)
             lanes_norm.append(s_n)
 
@@ -1034,8 +1053,8 @@ def render_doctor_html(report: DoctorReport, *, include_wire: bool = False) -> s
         )
         body = (
             f'<div class="hero"><div class="top"><div><span class="badge {b_cls}">{_esc(verdict, 80)}</span> '
-            f'<span class="pill">profile: {_esc(report.profile)}</span> <span class="pill">model: {_esc(redact_secret_text(report.model), 48)}</span></div>'
-            f'<div class="pill">{_esc(redact_secret_text(report.target_url), 72)}</div></div>'
+            f'<span class="pill">profile: {_esc(report.profile)}</span> <span class="pill">model: {_esc(model, 48)}</span></div>'
+            f'<div class="pill">{_esc(target_url, 72)}</div></div>'
             f'<div class="kpis">{kpis}</div></div>'
             f'<div class="sec"><div class="sec-h"><h2>Canary Multi-Lane Frame Waterfall</h2>'
             f'<div><button id="btn-abs" class="btn on" type="button">Absolute ms</button> '

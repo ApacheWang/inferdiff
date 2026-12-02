@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from urllib.parse import unquote
+from unittest.mock import patch
 
 from inferdiff import __version__
 from inferdiff.canary import PROBE_CATALOG, DoctorReport, ProbeResult
@@ -144,7 +145,9 @@ class ExporterTests(unittest.TestCase):
         cases = {case.get('name').split()[0]: case for case in suite.findall('testcase')}
         self.assertIn('Malformed call <tool> & arguments', cases['C1'].find('failure').get('message'))
         self.assertIn('WARN', cases['C4'].findtext('system-out'))
-        self.assertTrue(cases['C5'].find('skipped').get('message'))
+        skipped = cases['C5'].find('skipped')
+        self.assertFalse(skipped.attrib)  # Jenkins JUnit defines skipped as a simple string.
+        self.assertIn('No support', skipped.text)
         self.assertTrue(cases['C6'].find('error').get('message'))
         self.assertEqual(len(cases['C9']), 0)
         for secret in ('bEaReR xy', 'unknown-header-value', 'unknown-cookie-value', 'acct%2Fquery%2Dvalue',
@@ -168,6 +171,72 @@ class ExporterTests(unittest.TestCase):
         suite = self.assert_counts(render_junit(cases), tests=1, failures=1, skipped=0, errors=0)
         self.assertIn('First malformed tool call', suite.findtext('.//failure'))
         self.assertIn('Second malformed tool call', suite.findtext('.//failure'))
+
+    def test_shareable_reports_scrub_reflected_legacy_credentials_before_truncating(self):
+        from inferdiff.differ import diff_traces
+        from inferdiff.exporter import render_github_issue
+        from inferdiff.waterfall import render_audit_html, render_diff_html
+
+        authorization = 'opaque-auth-reflection'
+        query_key = 'opaque-query-reflection'
+        header_key = 'opaque-header-reflection'
+        body_key = 'opaque-body-reflection'
+        body = {'model': 'sample', 'stream': True}
+        with _serve(lambda path, request: (200, _tool_stream('stop'))) as host:
+            before = record_stream(url=host + '/v1/chat/completions', request_body=body, timeout=2)
+            after = record_stream(url=host + '/v1/chat/completions', request_body=body, timeout=2)
+        request = after.header.request
+        request['url'] += f'?api_key={query_key}'
+        request['headers_redacted'] = {'Authorization': f'Bearer {authorization}', 'x-api-key': header_key}
+        request['body'] = {**body, 'api_key': body_key, 'messages': [{'content': header_key}]}
+        request['effective_params']['model'] = header_key
+        after.header.label = f'shared {authorization}'
+        after.frames[0].raw_wire = f'data: {{"echo": "{header_key} {query_key} {body_key}"}}'
+        after.frames[0].sse_event = query_key
+        after.frames[0].parse_error = body_key
+        after.summary.assembled['finish_reason'] = authorization
+        finding = Finding('D1', 'UNCLOSED_TOOL_CALL_SUCCESS', 'P0', f'echoed {header_key} {query_key}', 0)
+        diff = diff_traces(before, after)
+        reports = (
+            render_audit_html(after, [finding], include_body=True, include_wire=True),
+            render_diff_html(before, after, diff, include_body=True, include_wire=True),
+            render_github_issue(after, audit_findings=[finding], before_path=f'{query_key}.jsonl',
+                                include_body=True, include_wire=True),
+            render_github_issue(before, after, diff_report=diff, include_body=True, include_wire=True),
+        )
+        for report in reports:
+            for secret in (authorization, query_key, header_key, body_key):
+                self.assertNotIn(secret, report)
+        self.assertIn('First-Divergence Inspector', reports[1])
+        self.assertLessEqual(len(reports[2].splitlines()), 25)
+
+    def test_report_text_scrubs_short_credentials_and_encoded_relative_query_names(self):
+        from inferdiff.redact import redact_secret_text, scrub_report_text
+
+        raw = ('{"Authorization": "Token a!", "x-api-key": "b!"} '
+               'GET /v1?%61pi%5Fkey=c!&amp;x-api-key=d!\nAuthorization: Digest realm="e!"')
+        for redacted in (redact_secret_text(raw), scrub_report_text(raw)):
+            for secret in ('a!', 'b!', 'c!', 'd!', 'e!'):
+                self.assertNotIn(secret, redacted)
+
+    def test_record_reading_piped_json_uses_utf8_even_with_an_otherwise_legacy_console(self):
+        request_bodies = []
+
+        def respond(path, request):
+            request_bodies.append(request)
+            return 200, _sse(
+                {'choices': [{'index': 0, 'delta': {'content': 'hello'}}]},
+                {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+            )
+
+        body = {'model': '測試模型', 'stream': True}
+        raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        with tempfile.TemporaryDirectory() as directory, _serve(respond) as host:
+            path = Path(directory) / 'utf8.trace.jsonl'
+            with io.TextIOWrapper(io.BytesIO(raw), encoding='cp1252') as pipe, patch('sys.stdin', pipe):
+                rc, _, stderr = _cli('record', '--url', host + '/v1/chat/completions', '--request', '-', '--out', path)
+        self.assertEqual((rc, stderr), (0, ''))
+        self.assertEqual(request_bodies, [body])
 
     def test_canary_cli_reports_warning_failure_skip_and_error(self):
         reflected = b'private-auth-key / private%2Fquery%2Dvalue / private-extra-credential'

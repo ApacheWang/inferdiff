@@ -233,11 +233,13 @@ def render_junit(cases: Sequence[_ReportCase], *, known_secrets: Sequence[str] =
         message = "\n".join(note for note in notes if note)
         if status == "WARN":
             ET.SubElement(testcase, "system-out").text = f"WARN: {message}"
+        elif status == "SKIP":
+            counts[status] += 1
+            ET.SubElement(testcase, "skipped").text = message or status
         else:
             counts[status] += 1
             element = ET.SubElement(testcase, _JUNIT_TAGS[status], message=message or status)
-            if status != "SKIP":
-                element.text = message
+            element.text = message
     suite.attrib.update(failures=str(counts["FAIL"]), skipped=str(counts["SKIP"]),
                         errors=str(counts["ERROR"]), time=f"{_positive_finite(total_seconds):.6f}")
     ET.indent(root)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
 from . import __version__
@@ -21,6 +21,8 @@ from .redact import (
     redact_secret_text,
     sanitize_body_for_export,
     sanitize_url_for_export,
+    scrub_report_text,
+    trace_report_secrets,
 )
 from .schema import TraceDocument, is_finite_number, is_strict_int
 
@@ -62,10 +64,10 @@ def _esc_md(text: Any, max_chars: int = 160) -> str:
     return flat
 
 
-def _one_line_wire(raw_wire: Optional[str], max_chars: int = 125) -> str:
+def _one_line_wire(raw_wire: Optional[str], max_chars: int = 125, *, known_secrets: Sequence[str] = ()) -> str:
     if raw_wire is None:
         return "null"
-    scrubbed = redact_secret_text(raw_wire)
+    scrubbed = scrub_report_text(raw_wire, known_secrets)
     compact = scrubbed.replace("\r\n", " | ").replace("\n", " | ").replace("\r", " | ")
     compact = _strip_controls_and_newlines(compact).strip(" |")
     if len(compact) > max_chars:
@@ -73,20 +75,21 @@ def _one_line_wire(raw_wire: Optional[str], max_chars: int = 125) -> str:
     return compact
 
 
-def _safe_shell_url(doc: TraceDocument) -> str:
+def _safe_shell_url(doc: TraceDocument, known_secrets: Sequence[str]) -> str:
     raw_url = str(doc.header.request.get("url") or "http://127.0.0.1:8080/v1/chat/completions")
     try:
-        clean = sanitize_url_for_export(raw_url)
+        clean = sanitize_url_for_export(raw_url, known_secrets=known_secrets)
     except ValueError:
         clean = "http://invalid-url.redacted/"
     return shlex.quote(clean)
 
 
-def _sanitized_curl_lines(doc: TraceDocument, *, include_body: bool = False) -> List[str]:
+def _sanitized_curl_lines(doc: TraceDocument, *, include_body: bool = False,
+                          known_secrets: Sequence[str] = ()) -> List[str]:
     """Build a POSIX-safe curl reproducer with --globoff --url and strict credential separation."""
-    quoted_url = _safe_shell_url(doc)
+    quoted_url = _safe_shell_url(doc, known_secrets)
     body = doc.header.request.get("body")
-    body_hash8 = str(doc.header.request.get("body_sha256") or "unknown")[:8]
+    body_hash8 = scrub_report_text(str(doc.header.request.get("body_sha256") or "unknown"), known_secrets)[:8]
 
     if not isinstance(body, dict):
         return [
@@ -95,7 +98,7 @@ def _sanitized_curl_lines(doc: TraceDocument, *, include_body: bool = False) -> 
         ]
 
     if include_body:
-        payload = sanitize_body_for_export(body)
+        payload = sanitize_body_for_export(body, known_secrets=known_secrets)
         compact_body = _strip_controls_and_newlines(
             json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
         )
@@ -110,6 +113,7 @@ def _sanitized_curl_lines(doc: TraceDocument, *, include_body: bool = False) -> 
 
     # Default shareable mode: never echo arbitrary user prompts or custom body fields
     safe_proto, omitted_arbitrary = extract_safe_repro_body(body)
+    safe_proto = sanitize_body_for_export(safe_proto, known_secrets=known_secrets)
     if not omitted_arbitrary:
         compact_body = _strip_controls_and_newlines(
             json.dumps(safe_proto, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
@@ -330,18 +334,21 @@ def sanitize_trace_for_json_export(
     return {"header": hdr, "summary": summary}
 
 
-def _safe_frame_summary(doc: TraceDocument, seq: Optional[int]) -> str:
+def _safe_frame_summary(doc: TraceDocument, seq: Optional[int], *, known_secrets: Sequence[str] = ()) -> str:
     if seq is None or seq < 0 or seq >= len(doc.frames):
         return "none"
     f = doc.frames[seq]
     norm = f.norm or {}
-    parts = [f"phase={_esc_md(norm.get('phase', 'UNKNOWN'), 24)}"]
+    def safe(value: object, width: int) -> str:
+        return _esc_md(scrub_report_text(str(value), known_secrets), width)
+
+    parts = [f"phase={safe(norm.get('phase', 'UNKNOWN'), 24)}"]
     if f.sse_event:
-        parts.append(f"event={_esc_md(f.sse_event, 40)}")
+        parts.append(f"event={safe(f.sse_event, 40)}")
     if norm.get("finish_reason"):
-        parts.append(f"finish_reason={_esc_md(norm['finish_reason'], 24)}")
+        parts.append(f"finish_reason={safe(norm['finish_reason'], 24)}")
     if norm.get("terminal_status"):
-        parts.append(f"status={_esc_md(norm['terminal_status'], 24)}")
+        parts.append(f"status={safe(norm['terminal_status'], 24)}")
     if norm.get("text_delta"):
         parts.append(f"text_delta_chars={len(norm['text_delta'])}")
     if norm.get("reasoning_delta"):
@@ -349,7 +356,7 @@ def _safe_frame_summary(doc: TraceDocument, seq: Optional[int]) -> str:
     if norm.get("tool_deltas"):
         parts.append(f"tool_deltas={len(norm['tool_deltas'])}")
     if f.parse_error:
-        parts.append(f"parse_error={_esc_md(f.parse_error, 48)}")
+        parts.append(f"parse_error={safe(f.parse_error, 48)}")
     return ", ".join(parts)
 
 
@@ -452,33 +459,40 @@ def render_github_issue(
 ) -> str:
     """Render a strictly <=25-line sanitized, zero-fluff GitHub Issue Markdown report."""
     lines: List[str] = []
+    secrets = trace_report_secrets(before)
+    if after is not None:
+        secrets.extend(trace_report_secrets(after))
+
+    def safe(value: object, width: int) -> str:
+        return _esc_md(scrub_report_text(str(value), secrets), width)
+
     # Preserve exact POSIX shell-quoted filenames (never truncate or rewrite after shlex.quote!)
-    q_before = shlex.quote(_strip_controls_and_newlines(before_path))
-    q_after = shlex.quote(_strip_controls_and_newlines(after_path))
+    q_before = shlex.quote(_strip_controls_and_newlines(scrub_report_text(before_path, secrets)))
+    q_after = shlex.quote(_strip_controls_and_newlines(scrub_report_text(after_path, secrets)))
 
     if after is not None and diff_report is not None:
         all_f = diff_report.after_findings + diff_report.pair_findings
         primary = f"{all_f[0].detector_id}: {all_f[0].code}" if all_f else ("SEMANTIC_DRIFT" if not diff_report.semantic_equal else "NO_REGRESSION")
         st = diff_report.summary_table
-        b_lbl = _esc_md(diff_report.before_label, 48)
-        a_lbl = _esc_md(diff_report.after_label, 48)
-        lines.append(f"### Wire-Level Regression Report (`inferdiff v{__version__}` - `{_esc_md(primary, 60)}`)")
+        b_lbl = safe(diff_report.before_label, 48)
+        a_lbl = safe(diff_report.after_label, 48)
+        lines.append(f"### Wire-Level Regression Report (`inferdiff v{__version__}` - `{safe(primary, 60)}`)")
         lines.append(f"| Metric | Baseline (`{b_lbl}`) | Target (`{a_lbl}`) |")
         lines.append("| :--- | :--- | :--- |")
         lines.append(
-            f"| HTTP / Clean EOF | `{_esc_md(st['before_status'], 16)}` / `{str(st['before_eof_clean']).lower()}` (`{st['before_frames']}` frames) "
-            f"| `{_esc_md(st['after_status'], 16)}` / `{str(st['after_eof_clean']).lower()}` (`{st['after_frames']}` frames) |"
+            f"| HTTP / Clean EOF | `{safe(st['before_status'], 16)}` / `{str(st['before_eof_clean']).lower()}` (`{st['before_frames']}` frames) "
+            f"| `{safe(st['after_status'], 16)}` / `{str(st['after_eof_clean']).lower()}` (`{st['after_frames']}` frames) |"
         )
         lines.append(
-            f"| Terminal Signal | `{_esc_md(st['before_finish_reason'], 24)}` / `{_esc_md(st['before_terminal_status'], 24)}` "
-            f"| `{_esc_md(st['after_finish_reason'], 24)}` / `{_esc_md(st['after_terminal_status'], 24)}` |"
+            f"| Terminal Signal | `{safe(st['before_finish_reason'], 24)}` / `{safe(st['before_terminal_status'], 24)}` "
+            f"| `{safe(st['after_finish_reason'], 24)}` / `{safe(st['after_terminal_status'], 24)}` |"
         )
         lines.append(
             f"| Timing (`ttft_eff` / `total`) | `{st['before_ttft_effective_ms']}` / `{st['before_total_ms']} ms` "
             f"| `{st['after_ttft_effective_ms']}` / `{st['after_total_ms']} ms` |"
         )
         lines.append(
-            f"| Completion Tokens | `{_esc_md(st['before_completion_tokens'], 16)}` | `{_esc_md(st['after_completion_tokens'], 16)}` |"
+            f"| Completion Tokens | `{safe(st['before_completion_tokens'], 16)}` | `{safe(st['after_completion_tokens'], 16)}` |"
         )
         if diff_report.first_divergence:
             d = diff_report.first_divergence
@@ -486,53 +500,53 @@ def render_github_issue(
         lines.append("")
         lines.append("**Minimal Reproducer (auth & secrets redacted):**")
         lines.append("```bash")
-        lines.extend(_sanitized_curl_lines(after, include_body=include_body))
+        lines.extend(_sanitized_curl_lines(after, include_body=include_body, known_secrets=secrets))
         lines.append("```")
         if all_f:
             f0 = all_f[0]
-            lines.append(f"**Finding (`[{f0.severity}] {f0.detector_id}:{f0.code}`):** {_esc_md(f0.message, 240)}")
+            lines.append(f"**Finding (`[{f0.severity}] {f0.detector_id}:{f0.code}`):** {safe(f0.message, 240)}")
         if diff_report.first_divergence:
             d = diff_report.first_divergence
             lines.append(f"**First Divergent Frame (`Target #{d.after_seq}` vs `Baseline #{d.before_seq}`):**")
             lines.append("```diff")
             if include_wire:
-                lines.append(f"- Baseline #{d.before_seq}: {_one_line_wire(d.before_raw_wire)}")
-                lines.append(f"+ Target   #{d.after_seq}: {_one_line_wire(d.after_raw_wire)}")
+                lines.append(f"- Baseline #{d.before_seq}: {_one_line_wire(d.before_raw_wire, known_secrets=secrets)}")
+                lines.append(f"+ Target   #{d.after_seq}: {_one_line_wire(d.after_raw_wire, known_secrets=secrets)}")
             else:
-                lines.append(f"- Baseline #{d.before_seq}: {_safe_frame_summary(before, d.before_seq)}")
-                lines.append(f"+ Target   #{d.after_seq}: {_safe_frame_summary(after, d.after_seq)}")
+                lines.append(f"- Baseline #{d.before_seq}: {_safe_frame_summary(before, d.before_seq, known_secrets=secrets)}")
+                lines.append(f"+ Target   #{d.after_seq}: {_safe_frame_summary(after, d.after_seq, known_secrets=secrets)}")
             lines.append("```")
         offline_cmd = _md_code_span(f"inferdiff diff {q_before} {q_after} --fail-on p1")
         lines.append(f"Reproduce offline: {offline_cmd} (exits `{diff_report.exit_code}`).")
     else:
         findings = audit_findings or []
         primary = f"{findings[0].detector_id}: {findings[0].code}" if findings else "CLEAN"
-        lbl = _esc_md(before.header.label or before.header.dialect, 48)
+        lbl = safe(before.header.label or before.header.dialect, 48)
         asm = before.summary.assembled
         t = before.summary.timing
         usage = asm.get("reported_usage") or {}
-        lines.append(f"### Wire-Level Audit Report (`inferdiff v{__version__}` - `{_esc_md(primary, 60)}`)")
+        lines.append(f"### Wire-Level Audit Report (`inferdiff v{__version__}` - `{safe(primary, 60)}`)")
         lines.append(f"| Metric | Target (`{lbl}`) |")
         lines.append("| :--- | :--- |")
-        lines.append(f"| HTTP / Clean EOF | `{_esc_md(before.header.response_meta.get('status_code'), 16)}` / `{str(before.summary.eof_clean).lower()}` (`{before.summary.total_frames}` frames) |")
-        lines.append(f"| Terminal Signal | `{_esc_md(asm.get('finish_reason'), 24)}` / `{_esc_md(asm.get('terminal_status'), 24)}` |")
+        lines.append(f"| HTTP / Clean EOF | `{safe(before.header.response_meta.get('status_code'), 16)}` / `{str(before.summary.eof_clean).lower()}` (`{before.summary.total_frames}` frames) |")
+        lines.append(f"| Terminal Signal | `{safe(asm.get('finish_reason'), 24)}` / `{safe(asm.get('terminal_status'), 24)}` |")
         lines.append(f"| Timing (`ttft_eff` / `total`) | `{t.get('ttft_effective_ms')}` / `{t.get('total_ms')} ms` |")
-        lines.append(f"| Output / Tokens | `{asm.get('content_utf8_bytes')} B`, `{len(asm.get('tool_calls') or [])}` tools / `{_esc_md(usage.get('completion_tokens'), 16)}` tokens |")
+        lines.append(f"| Output / Tokens | `{asm.get('content_utf8_bytes')} B`, `{len(asm.get('tool_calls') or [])}` tools / `{safe(usage.get('completion_tokens'), 16)}` tokens |")
         lines.append("")
         lines.append("**Minimal Reproducer (auth & secrets redacted):**")
         lines.append("```bash")
-        lines.extend(_sanitized_curl_lines(before, include_body=include_body))
+        lines.extend(_sanitized_curl_lines(before, include_body=include_body, known_secrets=secrets))
         lines.append("```")
         if findings:
             f0 = findings[0]
             lines.append(f"**Triggering Finding (`[{f0.severity}] {f0.detector_id}:{f0.code}`):**")
             lines.append("```text")
-            lines.append(_esc_md(f0.message, 240))
+            lines.append(safe(f0.message, 240))
             if f0.frame_seq is not None and 0 <= f0.frame_seq < len(before.frames):
                 if include_wire:
-                    lines.append(f"Frame #{f0.frame_seq}: {_one_line_wire(before.frames[f0.frame_seq].raw_wire)}")
+                    lines.append(f"Frame #{f0.frame_seq}: {_one_line_wire(before.frames[f0.frame_seq].raw_wire, known_secrets=secrets)}")
                 else:
-                    lines.append(f"Frame #{f0.frame_seq}: {_safe_frame_summary(before, f0.frame_seq)}")
+                    lines.append(f"Frame #{f0.frame_seq}: {_safe_frame_summary(before, f0.frame_seq, known_secrets=secrets)}")
             lines.append("```")
         offline_cmd = _md_code_span(f"inferdiff audit {q_before} --strict")
         lines.append(f"Reproduce offline: {offline_cmd}.")

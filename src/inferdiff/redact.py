@@ -6,7 +6,10 @@ import hashlib
 import json
 import re
 import urllib.parse
-from typing import Any, Callable, Dict, Mapping, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Sequence, Tuple
+
+if TYPE_CHECKING:
+    from .schema import TraceDocument
 
 SENSITIVE_HEADER_NAMES = frozenset(
     {
@@ -85,7 +88,7 @@ _SECRET_VALUE_PATTERNS = (
 )
 
 _REPORT_URL_RE = re.compile(r"https?://[^\s<>\"'\\]+", re.IGNORECASE)
-_REPORT_HEADER_NAMES = "|".join(re.escape(name) for name in sorted(SENSITIVE_HEADER_NAMES))
+_REPORT_HEADER_NAMES = "|".join(re.escape(name).replace(r"\-", "[-_]") for name in sorted(SENSITIVE_HEADER_NAMES))
 _REPORT_X_HEADER_NAMES = "|".join(re.escape(part) for part in _SENSITIVE_HEADER_SUBSTRINGS)
 _REPORT_HEADER_NAME = rf"(?:{_REPORT_HEADER_NAMES}|x-[\w-]*(?:{_REPORT_X_HEADER_NAMES})[\w-]*)"
 _REPORT_HEADER_RE = re.compile(
@@ -93,16 +96,15 @@ _REPORT_HEADER_RE = re.compile(
 )
 _REPORT_QUOTED_HEADER_RE = re.compile(
     rf"(?i)([\"'])(?P<name>{_REPORT_HEADER_NAME})\1[ \t]*:[ \t]*"
-    r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
 )
 _REDACTED_QUERY_RE = re.compile(r"REDACTED_sha256:[a-f0-9]{8}\Z")
 _REDACTED_HEADER_RE = re.compile(r"(?:[\w-]+ )?\$REDACTED_sha256:[a-f0-9]{8}\Z")
-_GEMINI_QUERY_KEY_RE = re.compile(
-    r"(?i)((?:[?&]|&amp;|\\u0026|\\u003f)(?:key|x-goog-api-key)=)([^&#\s\"'\\<>]+)"
+_INLINE_QUERY_RE = re.compile(
+    r"(?i)([?]|&amp;|&|\\u0026|\\u003f)((?:[\w-]|%[0-9a-f]{2})+)=([^&#\s\"'\\<>]+)"
 )
-_GEMINI_HEADER_KEY_RE = re.compile(
-    r"(?i)(?<![\w-])((?P<quote>[\"']?)x-goog-api-key(?P=quote)[ \t]*[:=][ \t]*)"
-    r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s\"'&,;}{<>]+)"
+_INLINE_HEADER_RE = re.compile(
+    rf"(?i)(?<![\w?&-])(?P<name>{_REPORT_HEADER_NAME})[ \t]*[:=][ \t]*(?P<value>[^\r\n]+)"
 )
 _PATH_CREDENTIAL_NAMES = {"key", "token", "sig", "signature", "bearer"}
 _JSON_STRING_RE = re.compile(r'"(?:\\[^\r\n]|[^"\\\r\n])*"')
@@ -280,7 +282,7 @@ def extract_header_secret_values(headers: Mapping[str, str], *, min_length: int 
                 value = value.strip().strip('"')
                 if len(value) >= min_length:
                     secrets_out.append(value)
-    return sorted(set(secrets_out), key=len, reverse=True)
+    return sorted(set(secrets_out), key=lambda value: (-len(value), value))
 
 
 def extract_query_secret_values(query: str) -> list[str]:
@@ -291,6 +293,8 @@ def extract_query_secret_values(query: str) -> list[str]:
 
 def extract_url_secret_values(url: str) -> list[str]:
     """Collect URL credentials that might be reflected outside the URL itself."""
+    if not isinstance(url, str):
+        return []
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
@@ -298,7 +302,7 @@ def extract_url_secret_values(url: str) -> list[str]:
     bare_query = [part for part in parts.query.split("&") if part and "=" not in part]
     _, path_secrets = _sanitize_url_path(parts.path)
     secrets = [urllib.parse.unquote(value) for value in (parts.username, parts.password, parts.fragment, *bare_query)
-               if value]
+                 if value]
     for field in parts.query.split("&"):
         raw_name, equals, raw_value = field.partition("=")
         if not equals or urllib.parse.unquote_plus(raw_name).lower() in SAFE_EXPORT_QUERY_KEYS:
@@ -309,6 +313,18 @@ def extract_url_secret_values(url: str) -> list[str]:
             if raw_value != value:
                 secrets.append(raw_value)
     return secrets + path_secrets
+
+
+def trace_report_secrets(doc: TraceDocument) -> list[str]:
+    """Collect credentials that may be reflected by an older or imported trace."""
+    request = doc.header.request
+    secrets = extract_url_secret_values(request.get("url") or "")
+    for metadata in (request, doc.header.response_meta):
+        for name in ("headers", "headers_redacted"):
+            headers = metadata.get(name)
+            if isinstance(headers, dict):
+                secrets.extend(extract_header_secret_values(headers, min_length=1))
+    return secrets + extract_body_secret_values(request.get("body"))
 
 
 def _is_report_credential(key: str) -> bool:
@@ -520,21 +536,25 @@ def redact_secret_text(text: str) -> str:
     if not text:
         return text
     def redact_query_key(match: re.Match[str]) -> str:
-        prefix, value = match.groups()
-        if value == "[redacted]" or _REDACTED_QUERY_RE.fullmatch(value.removeprefix("$")):
+        separator, encoded_name, value = match.groups()
+        name = urllib.parse.unquote_plus(encoded_name).lower()
+        if (not (name == "key" or _is_report_credential(name)) or value == "[redacted]"
+                or _REDACTED_QUERY_RE.fullmatch(value.removeprefix("$"))):
             return match.group()
-        return prefix + f"REDACTED_sha256:{fingerprint8(value)}"
+        return f"{separator}{encoded_name}=REDACTED_sha256:{fingerprint8(value)}"
 
-    def redact_google_header(match: re.Match[str]) -> str:
-        prefix, _, value = match.groups()
-        quote = value[0] if value[0] in "\"'" else ""
+    def redact_inline_header(match: re.Match[str]) -> str:
+        value = match.group("value")
+        quote = value[0] if value[0] in "\"'" and value[-1] == value[0] else ""
         secret = value[1:-1] if quote else value
         if not secret or secret == "[redacted]" or _REDACTED_HEADER_RE.fullmatch(secret):
             return match.group()
-        return f"{prefix}{quote}$REDACTED_sha256:{fingerprint8(secret)}{quote}"
+        prefix = match.group()[:-len(value)]
+        return f"{prefix}{quote}{redact_header_value(match.group('name').replace('_', '-'), secret)}{quote}"
 
-    out = _GEMINI_QUERY_KEY_RE.sub(redact_query_key, text)
-    out = _GEMINI_HEADER_KEY_RE.sub(redact_google_header, out)
+    out = _INLINE_QUERY_RE.sub(redact_query_key, text)
+    out = _REPORT_QUOTED_HEADER_RE.sub(redact_inline_header, out)
+    out = _INLINE_HEADER_RE.sub(redact_inline_header, out)
     for idx, pat in enumerate(_SECRET_VALUE_PATTERNS):
         if idx == 6:
             out = pat.sub(lambda m: f"{m.group(1)} $REDACTED_sha256:{fingerprint8(m.group(0))}", out)
@@ -576,7 +596,7 @@ def sanitize_url_for_error(url: str) -> str:
     return f"{parsed.scheme}://{netloc}{path}{suffix}"
 
 
-def sanitize_url_for_export(url: str) -> str:
+def sanitize_url_for_export(url: str, *, known_secrets: Sequence[str] = ()) -> str:
     """Validate HTTP(S) URL, strip userinfo/fragment, and redact non-allowlisted query params."""
     if not isinstance(url, str) or not url or has_control_chars(url):
         raise ValueError("Invalid or unsafe URL")
@@ -587,8 +607,12 @@ def sanitize_url_for_export(url: str) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     port = parsed.port  # raises ValueError if invalid
+    if scrub_known_secrets(host, known_secrets) != host:
+        host = "redacted.invalid"
     netloc = f"{host}:{port}" if port is not None else host
     path = sanitize_url_path(parsed.path or "/")
+    if known_secrets:
+        path = scrub_known_secrets(path, known_secrets, min_length=1)
 
     if parsed.query:
         # A query component without '=' may itself be a credential, with no public parameter name.
@@ -596,10 +620,13 @@ def sanitize_url_for_export(url: str) -> str:
         pairs = urllib.parse.parse_qsl("&".join(query_fields), keep_blank_values=True)
         safe_pairs = []
         for k, v in pairs:
-            if _REDACTED_QUERY_RE.fullmatch(v) or (k.lower() in SAFE_EXPORT_QUERY_KEYS and not _looks_like_secret(v)):
-                safe_pairs.append((k, v))
+            clean_name = scrub_known_secrets(k, known_secrets)
+            if _REDACTED_QUERY_RE.fullmatch(v) or (
+                k.lower() in SAFE_EXPORT_QUERY_KEYS and scrub_known_secrets(v, known_secrets, min_length=1) == v
+            ):
+                safe_pairs.append((clean_name, v))
             else:
-                safe_pairs.append((k, f"REDACTED_sha256:{fingerprint8(v)}"))
+                safe_pairs.append((clean_name, f"REDACTED_sha256:{fingerprint8(v)}"))
         query = urllib.parse.urlencode(safe_pairs, safe=":")
     else:
         query = ""
@@ -614,8 +641,11 @@ def _looks_like_secret(val: str) -> bool:
 def _collect_sensitive_values(obj: Any, out: list[str]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if _SENSITIVE_BODY_KEY_RE.search(str(k)) and isinstance(v, str) and len(v) >= 6:
+            if _is_report_credential(str(k)) and isinstance(v, str) and v:
                 out.append(v)
+                parts = v.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].lower() in RECOGNIZED_AUTH_SCHEMES:
+                    out.append(parts[1])
             else:
                 _collect_sensitive_values(v, out)
     elif isinstance(obj, list):
@@ -630,32 +660,24 @@ def extract_body_secret_values(body: Any) -> list[str]:
     return values
 
 
-def sanitize_body_for_export(obj: Any, *, key_name: str = "") -> Any:
+def sanitize_body_for_export(obj: Any, *, key_name: str = "", known_secrets: Sequence[str] = ()) -> Any:
     """Recursively redact sensitive fields, known secret values, and credential-shaped strings."""
-    # Longest first to avoid partial overlap
-    known_secrets = sorted(set(extract_body_secret_values(obj)), key=len, reverse=True)
-
-    def _scrub_str(text: str) -> str:
-        s = redact_secret_text(text)
-        for sec in known_secrets:
-            if sec in s:
-                s = s.replace(sec, f"$REDACTED_sha256:{fingerprint8(sec)}")
-        return s
+    scrub = _known_secret_scrubber((*known_secrets, *extract_body_secret_values(obj)), 1)
 
     def _walk(node: Any) -> Any:
         if isinstance(node, dict):
             out: Dict[str, Any] = {}
             for k, v in node.items():
                 k_str = str(k)
-                if _SENSITIVE_BODY_KEY_RE.search(k_str):
+                if _is_report_credential(k_str):
                     out[k_str] = f"$REDACTED_sha256:{fingerprint8(str(v))}"
                 else:
-                    out[k_str] = _walk(v)
+                    out[scrub(k_str)] = _walk(v)
             return out
         if isinstance(node, list):
             return [_walk(item) for item in node]
         if isinstance(node, str):
-            return _scrub_str(node)
+            return scrub(node)
         return node
 
     return _walk(obj)

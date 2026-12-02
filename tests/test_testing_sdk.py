@@ -330,3 +330,25 @@ class BadgeCliTests(unittest.TestCase):
                 ET.fromstring(svg)
                 for sensitive in (_PRIVATE_URL, _API_KEY, _BEARER, query_key, short_key, private_host, private_path):
                     self.assertNotIn(sensitive, svg)
+
+    def test_cli_rejects_oversized_badge_input_from_stdin_and_file(self):
+        payload = json.dumps(self._summary("A", "PASS")).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.json"
+            summary.write_bytes(payload)
+            with patch("inferdiff.cli._MAX_BADGE_INPUT_BYTES", 64, create=True):
+                for source in ("-", str(summary)):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with self.subTest(source=source), patch("sys.stdin", io.TextIOWrapper(io.BytesIO(payload))), \
+                            redirect_stdout(stdout), redirect_stderr(stderr):
+                        self.assertEqual(main(["badge", source]), 1)
+                        self.assertIn("limit", stderr.getvalue())
+                        self.assertEqual(stdout.getvalue(), "")
+
+    def test_cli_rejects_deep_badge_input_without_echoing_payload(self):
+        payload = "[" * 2000 + json.dumps(_PRIVATE_URL) + "]" * 2000
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("sys.stdin", io.StringIO(payload)), redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(main(["badge", "-"]), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn(_PRIVATE_URL, stderr.getvalue())

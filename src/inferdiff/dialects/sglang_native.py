@@ -39,13 +39,13 @@ def normalize_frame(
         delta.inband_error = str(payload["error"])
         return delta
 
-    if isinstance(payload.get("text"), str):
+    if isinstance(payload.get("text"), str) and payload["text"]:
         cum = payload["text"]
         if cum.startswith(prev_text):
             delta.text_delta = cum[len(prev_text) :]
         else:
-            # Non-monotonic prefix rewrite: keep literal string for forensic visibility
-            delta.text_delta = cum
+            # The replacement stays in raw wire evidence. Appending it invents output.
+            delta.protocol_error = "sglang_non_monotonic_text"
 
     fr_obj = meta.get("finish_reason")
     if isinstance(fr_obj, dict) and isinstance(fr_obj.get("type"), str) and fr_obj["type"]:

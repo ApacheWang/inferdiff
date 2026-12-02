@@ -6,10 +6,12 @@ from collections.abc import Iterator
 from dataclasses import asdict, replace
 from typing import Any
 
-from .detectors import detect_d1, detect_d4
+from .detectors import detect_d1, detect_d2, detect_d4
 from .dialects import normalize_payload
 from .dialects.anthropic_messages import TOOL_TYPES
-from .recorder import NDJSONFramer, SSEFramer, WireChunk, build_frame_from_chunk
+from .recorder import (
+    MAX_CAPTURE_BYTES, MAX_CAPTURE_FRAMES, NDJSONFramer, SSEFramer, WireChunk, build_frame_from_chunk,
+)
 from .redact import is_protocol_enum, is_protocol_event
 from .schema import (
     VALID_DIALECTS,
@@ -23,6 +25,7 @@ from .schema import (
 
 _ALIASES = {"openai": "openai-chat", "anthropic": "anthropic-messages", "gemini": "gemini-sse"}
 CAPTURE_DIALECTS = ("auto", *VALID_DIALECTS, *_ALIASES)
+_MAX_CANDIDATES = 128
 _MESSAGES = {
     "D1": "The stream reported success with an incomplete or inconsistent tool call.",
     "D2": "The stream contains U+FFFD or invalid Unicode.",
@@ -125,6 +128,7 @@ def _candidate_streams(
     ids: dict[int, dict[int, str]] = {}
     collisions = set()
     shared = []
+    normalized_count = 0
     for frame in frames:
         payload = payloads[frame.seq]
         choices = list(_objects(payload.get(field)))
@@ -133,6 +137,11 @@ def _candidate_streams(
             continue
         for position, choice in choices:
             index = _index(choice, position)
+            normalized_count += 1
+            if index not in streams and len(streams) >= _MAX_CANDIDATES:
+                raise ValueError(f"Capture exceeds the {_MAX_CANDIDATES}-candidate limit.")
+            if normalized_count > MAX_CAPTURE_FRAMES:
+                raise ValueError(f"Capture exceeds the {MAX_CAPTURE_FRAMES}-frame limit after separating candidates.")
             if dialect == "openai-chat":
                 choice, collision = _chat_choice(choice, ids.setdefault(index, {}))
                 if collision:
@@ -144,6 +153,8 @@ def _candidate_streams(
                 candidate = replace(frame, norm={}, parse_error="invalid_candidate")
             streams.setdefault(index, []).append(candidate)
 
+    if normalized_count + len(shared) * len(streams) > MAX_CAPTURE_FRAMES:
+        raise ValueError(f"Capture exceeds the {MAX_CAPTURE_FRAMES}-frame limit after separating candidates.")
     return [sorted(stream + shared, key=lambda frame: frame.seq) for stream in streams.values()] or [shared], collisions
 
 
@@ -178,7 +189,7 @@ def _stop_reason_violations(dialect: str, payloads: list[dict]) -> Iterator[int 
                 yield seq
             else:
                 final_reasons[index] = reason
-    for index in last_seen.keys() - final_reasons.keys():
+    for index in sorted(last_seen.keys() - final_reasons.keys()):
         yield last_seen[index]
     if not last_seen:
         yield len(payloads) - 1 if payloads else None
@@ -243,6 +254,8 @@ def _has_expected_usage(dialect: str, payloads: list[dict], frames: list[TraceFr
 def inspect_sse(sse_text: str, *, dialect: str, expect_usage: bool) -> tuple[str, list[dict]]:
     if not isinstance(sse_text, str):
         raise TypeError("SSE input must be text.")
+    if len(sse_text) > MAX_CAPTURE_BYTES:
+        raise ValueError(f"Capture exceeds the {MAX_CAPTURE_BYTES}-byte limit.")
     return _inspect_stream(sse_text.encode("utf-8", errors="surrogatepass"), dialect, expect_usage, ndjson=False)
 
 
@@ -287,12 +300,22 @@ def _resolve_dialect(dialect: str) -> str:
 
 def _frame_wire(raw: bytes, *, ndjson: bool) -> list[WireChunk]:
     framer = NDJSONFramer() if ndjson else SSEFramer()
-    return framer.feed(raw, 0) + framer.finish(0)
+    chunks = []
+    for offset in range(0, len(raw), 8192):
+        chunks.extend(framer.feed(raw[offset:offset + 8192], 0))
+        if len(chunks) > MAX_CAPTURE_FRAMES:
+            raise ValueError(f"Capture exceeds the {MAX_CAPTURE_FRAMES}-frame limit.")
+    chunks.extend(framer.finish(0))
+    if len(chunks) > MAX_CAPTURE_FRAMES:
+        raise ValueError(f"Capture exceeds the {MAX_CAPTURE_FRAMES}-frame limit.")
+    return chunks
 
 
 def _inspect_stream(
     raw: bytes, dialect: str, expect_usage: bool, *, ndjson: bool, require_payload: bool = False,
 ) -> tuple[str, list[dict]]:
+    if len(raw) > MAX_CAPTURE_BYTES:
+        raise ValueError(f"Capture exceeds the {MAX_CAPTURE_BYTES}-byte limit.")
     chunks = _frame_wire(raw, ndjson=ndjson)
     decoded = [_load_payload(chunk.payload_text) for chunk in chunks]
     if require_payload and not any(payload is not None or chunk.payload_text == "[DONE]"
@@ -352,7 +375,8 @@ def _inspect_chunks(
             # A saved capture may retain data frames while dropping SSE event names.
             chunk = replace(chunk, sse_event=event_type)
         try:
-            if original is not None and (dialect == recording.header.dialect or not chunk.payload_text):
+            if (original is not None and not chunk.framing_error
+                    and (dialect == recording.header.dialect or not chunk.payload_text)):
                 frame = original
             else:
                 frame, previous_text = build_frame_from_chunk(
@@ -390,6 +414,18 @@ def _inspect_chunks(
         elif dialect == "gemini-sse" and doc.summary.assembled["finish_reason"] == "STOP":
             for finding in broken_tools + broken_stream:
                 add("C10", finding.frame_seq, message="Gemini reported STOP with a malformed or incomplete stream.")
+
+    if recording is None and all(
+        not doc.summary.assembled["content_text"].strip() and not doc.summary.assembled["tool_calls"] for doc in docs
+    ):
+        for doc in docs:
+            completion = doc.summary.assembled["reported_usage"].get("completion_tokens")
+            if is_strict_int(completion) and completion > 0:
+                ghosts = detect_d2(doc)
+                if ghosts:
+                    add("D2", ghosts[0].frame_seq,
+                        message="The stream reports completion tokens without visible output or tool calls.")
+                    break  # Response-wide usage cannot be attributed to an individual candidate.
 
     if dialect in {"anthropic-messages", "gemini-sse"} and has_provider_payloads:
         for seq in _stop_reason_violations(dialect, payloads):

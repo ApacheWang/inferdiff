@@ -7,11 +7,14 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 from ._probe_data import NUMBER, PROBE_FIELDS
 
 SCHEMA_VERSION = "inferdiff.trace.v1"
+MAX_TRACE_BYTES = 64 * 1024 * 1024
+MAX_TRACE_LINE_BYTES = 16 * 1024 * 1024
+MAX_TRACE_FRAMES = 32768
 
 EXIT_OK = 0
 EXIT_USAGE_OR_IO_ERROR = 1
@@ -865,29 +868,51 @@ def validate_backend_probe(value: Any, ctx: str) -> None:
     visit(value, PROBE_FIELDS, 0)
 
 
-def load_trace(path: Union[str, Path], *, source: str | None = None) -> TraceDocument:
+def load_trace(
+    path: Union[str, Path], *, source: str | None = None,
+    max_bytes: int = MAX_TRACE_BYTES, max_frames: int = MAX_TRACE_FRAMES,
+) -> TraceDocument:
     """Load and strictly validate an inferdiff.trace.v1 JSONL file."""
     trace_file = Path(path)
     src = str(trace_file) if source is None else source
     try:
-        # JSONL uses LF or CRLF. Other Unicode separators can appear inside a valid string.
-        with trace_file.open(encoding="utf-8", newline="\n") as fh:
-            return parse_trace(fh, source=src)
+        with trace_file.open("rb") as fh:
+            return parse_trace_bytes(fh, source=src, max_bytes=max_bytes, max_frames=max_frames)
     except FileNotFoundError as exc:
         raise TraceSchemaError(f"Trace file not found: {src}") from exc
     except OSError as exc:
         raise TraceSchemaError(f"{src}: failed to read trace ({exc.strerror or type(exc).__name__})") from exc
-    except UnicodeDecodeError as exc:
-        raise TraceSchemaError(f"{src}: trace is not valid UTF-8") from exc
 
 
-def parse_trace(lines: Iterable[str], *, source: str) -> TraceDocument:
+def parse_trace_bytes(
+    stream: BinaryIO, *, source: str, max_bytes: int = MAX_TRACE_BYTES, max_frames: int = MAX_TRACE_FRAMES,
+) -> TraceDocument:
+    """Read UTF-8 JSONL with bounded lines and a bounded aggregate."""
+    def lines() -> Iterator[str]:
+        remaining = max_bytes
+        while raw := stream.readline(min(remaining, MAX_TRACE_LINE_BYTES) + 1):
+            if len(raw) > MAX_TRACE_LINE_BYTES:
+                raise TraceSchemaError(f"{source}: trace exceeds the record byte limit ({MAX_TRACE_LINE_BYTES} bytes).")
+            if len(raw) > remaining:
+                raise TraceSchemaError(f"{source}: trace exceeds the {max_bytes}-byte limit.")
+            remaining -= len(raw)
+            try:
+                yield raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise TraceSchemaError(f"{source}: trace is not valid UTF-8") from exc
+
+    return parse_trace(lines(), source=source, max_frames=max_frames)
+
+
+def parse_trace(lines: Iterable[str], *, source: str, max_frames: int = MAX_TRACE_FRAMES) -> TraceDocument:
     """Validate trace records from a file or an in-memory capture."""
     src = source
     records: List[Dict[str, Any]] = []
     for lineno, line in enumerate(lines, start=1):
         if not line.strip():
             continue
+        if len(records) >= max_frames + 2:
+            raise TraceSchemaError(f"{src}: trace exceeds the {max_frames}-frame limit.")
         try:
             obj = strict_json_loads(line)
         except (json.JSONDecodeError, ValueError, RecursionError) as exc:

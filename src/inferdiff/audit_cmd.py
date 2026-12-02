@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
+from . import _sse_contract
 from ._sse_contract import contract_report, inspect_capture, inspect_recording
 from .detectors import DETECTOR_NAMES, VALID_AUDIT_DETECTORS, Finding, audit_trace
 from .exporter import MAX_ISSUE_LINES, sanitize_trace_for_json_export
@@ -15,7 +16,8 @@ from .exporters import _ReportCase
 from .redact import is_protocol_enum, scrub_report_data
 from .schema import (
     EXIT_OK, EXIT_SEMANTIC_REGRESSION, EXIT_SILENT_PROTOCOL_BREACH, TraceDocument,
-    empty_usage, is_finite_number, is_strict_int, parse_trace, strict_json_loads,
+    MAX_TRACE_BYTES, MAX_TRACE_LINE_BYTES, empty_usage, is_finite_number, is_strict_int, parse_trace_bytes,
+    strict_json_loads,
 )
 
 AUDIT_RULES = VALID_AUDIT_DETECTORS | {"C9", "C10"}
@@ -44,20 +46,32 @@ def select_audit_rules(raw: str | None) -> set[str] | None:
 
 
 def read_capture(source: str) -> bytes:
+    limit = MAX_TRACE_BYTES
     try:
         if source != "-":
-            return Path(source).read_bytes()
-        if hasattr(sys.stdin, "buffer"):
-            return sys.stdin.buffer.read()
-        return sys.stdin.read().encode("utf-8", errors="surrogatepass")
+            with Path(source).open("rb") as stream:
+                raw = stream.read(limit + 1)
+        elif hasattr(sys.stdin, "buffer"):
+            raw = sys.stdin.buffer.read(limit + 1)
+        else:
+            raw = sys.stdin.read(limit + 1).encode("utf-8", errors="surrogatepass")
     except (OSError, ValueError):
         raise ValueError("Could not read the audit input.") from None
+    if len(raw) > limit:
+        raise ValueError(f"Audit input exceeds the {limit}-byte limit.")
+    wire_limit = _sse_contract.MAX_CAPTURE_BYTES
+    if len(raw) > wire_limit and not _is_trace(raw.removeprefix(b"\xef\xbb\xbf")):
+        raise ValueError(f"Audit input exceeds the {wire_limit}-byte limit for wire captures.")
+    return raw
 
 
 def _is_trace(raw: bytes) -> bool:
     if not raw.lstrip().startswith(b"{"):
         return False
-    for line in io.BytesIO(raw):
+    stream = io.BytesIO(raw)
+    while line := stream.readline(MAX_TRACE_LINE_BYTES + 1):
+        if len(line) > MAX_TRACE_LINE_BYTES:
+            return False
         line = line.lstrip()
         if not line:
             continue
@@ -87,12 +101,14 @@ def _recorded_finding(finding: Finding, total_frames: int) -> dict:
 def audit_capture(
     raw: bytes, *, dialect: str, expect_usage: bool, strict: bool, only: set[str] | None,
 ) -> tuple[dict, TraceDocument | None, list[Finding]]:
+    if len(raw) > MAX_TRACE_BYTES:
+        raise ValueError(f"Audit input exceeds the {MAX_TRACE_BYTES}-byte limit.")
     raw = raw.removeprefix(b"\xef\xbb\xbf")
     doc = None
     recorded = []
     if _is_trace(raw):
         try:
-            doc = parse_trace(io.StringIO(raw.decode("utf-8")), source="Audit trace")
+            doc = parse_trace_bytes(io.BytesIO(raw), source="Audit trace")
             dialect, findings = inspect_recording(doc, dialect=dialect, expect_usage=expect_usage)
             trace_rules = VALID_AUDIT_DETECTORS if only is None else only & VALID_AUDIT_DETECTORS
             trace_rules -= {"D4"}  # The shared checks include wire validity and recorded EOF evidence.

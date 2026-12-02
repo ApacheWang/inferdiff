@@ -11,9 +11,15 @@ from . import __version__
 from .detectors import D1, Finding, audit_trace, detect_d5, detect_d8_pair
 from .exporter import _strip_controls_and_newlines
 from .redact import scrub_report_text
-from .schema import EXIT_OK, EXIT_SEMANTIC_REGRESSION, EXIT_SILENT_PROTOCOL_BREACH, TraceDocument, is_strict_int, load_trace
+from .schema import (
+    EXIT_OK, EXIT_SEMANTIC_REGRESSION, EXIT_SILENT_PROTOCOL_BREACH, MAX_TRACE_BYTES, MAX_TRACE_FRAMES,
+    TraceDocument, is_strict_int, load_trace,
+)
 
 _TRACE_SUFFIX = ".trace.jsonl"
+MAX_REPLAY_BYTES = MAX_TRACE_BYTES
+MAX_REPLAY_FRAMES = MAX_TRACE_FRAMES
+MAX_REPLAY_TRACES = 1024
 
 
 @dataclass(frozen=True)
@@ -106,6 +112,8 @@ def _trace_paths(value: str | Path, *, directory_only: bool = False) -> dict[str
         for file in path.rglob(f"*{_TRACE_SUFFIX}"):
             if not file.name.endswith(_TRACE_SUFFIX) or not file.is_file():
                 continue
+            if len(traces) >= MAX_REPLAY_TRACES:
+                raise ValueError(f"Replay exceeds the {MAX_REPLAY_TRACES}-trace bundle limit.")
             name = _trace_name(file.relative_to(path))
             if name in traces:
                 raise ValueError(f"Duplicate normalized replay trace name: {name!r}.")
@@ -160,13 +168,30 @@ def run_replay(path: str | Path, *, baseline: str | Path | None = None, strict: 
     """Audit saved traces and optionally compare matching relative filenames."""
     paths = _trace_paths(path)
     baseline_paths = _trace_paths(baseline, directory_only=True) if baseline is not None else {}
+    if len(paths) + len(baseline_paths) > MAX_REPLAY_TRACES:
+        raise ValueError(f"Replay exceeds the {MAX_REPLAY_TRACES}-trace bundle limit.")
+
+    remaining_bytes = MAX_REPLAY_BYTES
+    remaining_frames = MAX_REPLAY_FRAMES
+
+    def read_trace(file: Path, source: str) -> TraceDocument:
+        nonlocal remaining_bytes, remaining_frames
+        size = file.stat().st_size
+        if size > remaining_bytes:
+            raise ValueError(f"Replay exceeds the bundle byte limit ({MAX_REPLAY_BYTES} bytes).")
+        # Prevent a file that grows after stat() from bypassing the bundle budget.
+        doc = load_trace(file, source=source, max_bytes=size, max_frames=remaining_frames)
+        remaining_bytes -= size
+        remaining_frames -= len(doc.frames)
+        return doc
+
     baseline_traces = {}
     for name, file in baseline_paths.items():
-        doc = load_trace(file, source=f"Replay baseline trace {name!r}")
+        doc = read_trace(file, f"Replay baseline trace {name!r}")
         baseline_traces[name] = ReplayTrace(file, name, doc, audit_trace(doc))
     traces = {}
     for name, file in paths.items():
-        doc = load_trace(file, source=f"Replay input trace {name!r}")
+        doc = read_trace(file, f"Replay input trace {name!r}")
         prior = baseline_traces.get(name)
         pair_findings = detect_d5(prior.doc, doc) + detect_d8_pair(prior.doc, doc) if prior else None
         traces[name] = ReplayTrace(file, name, doc, audit_trace(doc), pair_findings)

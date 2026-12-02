@@ -20,10 +20,12 @@ def detect_dialect(url_path: str, content_type: str = "", *, default: str = "ope
         return "openai-responses"
     if path.endswith("/v1/chat/completions") or path.endswith("/chat/completions"):
         return "openai-chat"
-    if path.endswith("/api/chat") or path.endswith("/api/generate") or ct == "application/x-ndjson":
+    if path.endswith("/api/chat") or path.endswith("/api/generate"):
         return "ollama-ndjson"
     if path.endswith("/generate"):
         return "sglang-native"
+    if ct in {"application/x-ndjson", "application/ndjson"}:
+        return "ollama-ndjson"
     return default
 
 

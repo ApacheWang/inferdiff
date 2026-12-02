@@ -40,6 +40,8 @@ from .redact import (
     scrub_report_text,
 )
 from .schema import (
+    MAX_TRACE_BYTES,
+    MAX_TRACE_LINE_BYTES,
     TraceDocument,
     TraceFrame,
     TraceHeader,
@@ -60,8 +62,13 @@ from .schema import (
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _MANAGED_HEADERS = frozenset({"content-length", "transfer-encoding", "host"})
 _MAX_CHUNK_LINE_BYTES = 16384
+_MAX_CHUNK_SIZE_DIGITS = 16
 _MAX_TRAILER_BYTES = 65536
 _SSE_LINE_RE = re.compile(r"[^\r\n]+")
+_SSE_DELIMITER = re.compile(br"[\r\n]")
+MAX_WIRE_FRAME_BYTES = 1024 * 1024
+MAX_CAPTURE_BYTES = 32 * 1024 * 1024
+MAX_CAPTURE_FRAMES = 32768
 # One EOF phase can make five default HTTP calls plus a local snapshot.
 _PROBE_HOOK_BUDGET = 12.0
 # The built-in TTFT hooks only schedule work or return immediately.
@@ -184,7 +191,10 @@ def _scrub_normalized_data(data: dict[str, Any], dialect: str, known_secrets: Se
 class SSEFramer:
     """Incremental WHATWG SSE byte framer resilient to split UTF-8, mixed CRLF/LF/CR, and sticky packets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_frame_bytes: int = MAX_WIRE_FRAME_BYTES) -> None:
+        self._max_frame_bytes = max_frame_bytes
+        self._oversized = False
+        self._discard_line = False
         self._bom_checked = False
         self._bom_buf = bytearray()
         self._line_buf = bytearray()
@@ -204,19 +214,18 @@ class SSEFramer:
         data = chunk
 
         if not self._bom_checked:
-            self._bom_buf.extend(data)
+            buffered = len(self._bom_buf)
+            prefix_len = 3 - buffered
+            self._bom_buf.extend(data[:prefix_len])
             if len(self._bom_buf) < 3:
                 if b"\xef\xbb\xbf".startswith(bytes(self._bom_buf)):
                     return events
-                data = bytes(self._bom_buf)
-                self._bom_buf.clear()
-                self._bom_checked = True
-            else:
-                if self._bom_buf[:3] == b"\xef\xbb\xbf":
-                    del self._bom_buf[:3]
-                data = bytes(self._bom_buf)
-                self._bom_buf.clear()
-                self._bom_checked = True
+            if self._bom_buf == b"\xef\xbb\xbf":
+                data = data[prefix_len:]
+            elif buffered:
+                data = bytes(self._bom_buf) + data[prefix_len:]
+            self._bom_buf.clear()
+            self._bom_checked = True
 
         i = 0
         n = len(data)
@@ -241,6 +250,21 @@ class SSEFramer:
                     ts, ev, sufs, raw = self._pending_dispatch
                     self._pending_dispatch = None
                     events.append(self._emit(ts, ev, sufs, raw, incomplete=False))
+
+            if self._oversized:
+                if b in (0x0D, 0x0A):
+                    if not self._discard_line:
+                        events.append(WireChunk(t_mono_ns, None, "", "", framing_error="wire_frame_too_large"))
+                        self._oversized = False
+                    self._discard_line = False
+                    self._pending_cr = b == 0x0D
+                    self._discard_next_lf = self._pending_cr
+                    i += 1
+                else:
+                    self._discard_line = True
+                    delimiter = _SSE_DELIMITER.search(data, i)
+                    i = delimiter.start() if delimiter else n
+                continue
 
             if b == 0x0D:  # CR
                 line = bytes(self._line_buf)
@@ -278,8 +302,16 @@ class SSEFramer:
                     self._handle_line(line)
                 i += 1
             else:
-                self._line_buf.append(b)
-                i += 1
+                delimiter = _SSE_DELIMITER.search(data, i)
+                end = delimiter.start() if delimiter else n
+                if len(self._block_raw) + len(self._line_buf) + end - i > self._max_frame_bytes:
+                    self._line_buf.clear()
+                    self._reset_block()
+                    self._oversized = True
+                    self._discard_line = True
+                else:
+                    self._line_buf.extend(data[i:end])
+                i = end
         return events
 
     def finish(self, t_end_ns: int) -> List[WireChunk]:
@@ -294,6 +326,10 @@ class SSEFramer:
             self._pending_dispatch = None
             self._pending_cr = False
             events.append(self._emit(ts, ev, sufs, raw, incomplete=False))
+        if self._oversized:
+            events.append(WireChunk(t_end_ns, None, "", "", framing_error="wire_frame_too_large"))
+            self._oversized = False
+            self._discard_line = False
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()
@@ -356,20 +392,32 @@ class SSEFramer:
 class NDJSONFramer:
     """Strict incremental line-delimited JSON byte framer for Ollama /api/chat and /api/generate."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_frame_bytes: int = MAX_WIRE_FRAME_BYTES) -> None:
+        self._max_frame_bytes = max_frame_bytes
         self._buf = bytearray()
+        self._oversized = False
 
     def feed(self, chunk: bytes, t_mono_ns: int) -> List[WireChunk]:
-        if not chunk:
-            return []
-        self._buf.extend(chunk)
         out: List[WireChunk] = []
-        while True:
-            nl = self._buf.find(b"\n")
+        start = 0
+        while start < len(chunk):
+            nl = chunk.find(b"\n", start)
+            end = len(chunk) if nl == -1 else nl + 1
+            if not self._oversized:
+                if len(self._buf) + end - start > self._max_frame_bytes:
+                    self._oversized = True
+                    self._buf.clear()
+                else:
+                    self._buf.extend(chunk[start:end])
             if nl == -1:
                 break
-            raw_line = bytes(self._buf[: nl + 1])
-            del self._buf[: nl + 1]
+            start = end
+            if self._oversized:
+                out.append(WireChunk(t_mono_ns, None, "", "", framing_error="wire_frame_too_large"))
+                self._oversized = False
+                continue
+            raw_line = bytes(self._buf)
+            self._buf.clear()
             # Consume exact single LF or CRLF delimiter; reject embedded bare CR (e.g. \r\r\n)
             if raw_line.endswith(b"\r\n"):
                 content = raw_line[:-2]
@@ -407,6 +455,9 @@ class NDJSONFramer:
         return out
 
     def finish(self, t_end_ns: int) -> List[WireChunk]:
+        if self._oversized:
+            self._oversized = False
+            return [WireChunk(t_end_ns, None, "", "", framing_error="wire_frame_too_large")]
         if not self._buf:
             return []
         raw_line = bytes(self._buf)
@@ -497,18 +548,22 @@ def _iter_chunked_body_strict(fp: Any, read_size: int = 8192) -> Iterator[Tuple[
         if state == "CHUNK_SIZE":
             idx = buf.find(b"\r\n")
             if idx == -1:
-                if len(buf) > _MAX_CHUNK_LINE_BYTES:
+                if len(buf) - int(buf.endswith(b"\r")) > _MAX_CHUNK_LINE_BYTES:
                     yield b"", False
                     return
                 if not _fill():
                     yield b"", False
                     return
                 continue
+            if idx > _MAX_CHUNK_LINE_BYTES:
+                yield b"", False
+                return
             size_line = bytes(buf[:idx])
             del buf[: idx + 2]
             semi = size_line.find(b";")
             size_part = (size_line[:semi] if semi != -1 else size_line).strip()
-            if not size_part or any(c not in b"0123456789abcdefABCDEF" for c in size_part):
+            if (not 0 < len(size_part) <= _MAX_CHUNK_SIZE_DIGITS
+                    or any(c not in b"0123456789abcdefABCDEF" for c in size_part)):
                 yield b"", False
                 return
             chunk_size = int(size_part, 16)
@@ -554,13 +609,12 @@ def _iter_chunked_body_strict(fp: Any, read_size: int = 8192) -> Iterator[Tuple[
                     yield b"", False
                     return
                 continue
-            trailer_line = bytes(buf[:idx])
-            del buf[: idx + 2]
-            trailer_bytes += len(trailer_line) + 2
+            trailer_bytes += idx + 2
             if trailer_bytes > _MAX_TRAILER_BYTES:
                 yield b"", False
                 return
-            if len(trailer_line) == 0:
+            del buf[: idx + 2]
+            if idx == 0:
                 # Explicitly observed final empty CRLF terminating chunked body!
                 yield b"", True
                 return
@@ -717,7 +771,8 @@ def build_frame_from_chunk(
             sglang_prev_text,
         )
     new_prev = sglang_prev_text
-    if dialect == "sglang-native" and isinstance(payload_obj.get("text"), str) and payload_obj["text"] != "":
+    if (dialect == "sglang-native" and not norm_obj.protocol_error
+            and isinstance(payload_obj.get("text"), str) and payload_obj["text"]):
         new_prev = payload_obj["text"]
 
     norm_dict = dataclasses.asdict(norm_obj)
@@ -913,18 +968,25 @@ def record_stream(
             header.response_meta["content_type"] = scrub_report_text(content_type, outgoing_secrets)
         header.backend_probe = scrub_report_data(header.backend_probe, outgoing_secrets)
 
-    framer: Union[SSEFramer, NDJSONFramer] = (
-        NDJSONFramer() if resolved_dialect == "ollama-ndjson" else SSEFramer()
+    media_type = content_type.partition(";")[0].strip().lower()
+    ndjson = resolved_dialect == "ollama-ndjson" or (
+        resolved_dialect == "sglang-native" and media_type in {"application/x-ndjson", "application/ndjson"}
     )
+    framer = NDJSONFramer() if ndjson else SSEFramer()
 
     expected_len: Optional[int] = None
     cl_valid = True
 
     fh = None
     frames: List[TraceFrame] = []
+    frame_offsets: List[int] = []
+    header_size = 0
+    written_bytes = 0
+    summary_budget = min(MAX_TRACE_LINE_BYTES, MAX_TRACE_BYTES // 2)
     prev_rel_ms = 0.0
     sglang_prev = ""
     bytes_read = 0
+    capture_limited = False
     socket_eof_clean = True
     probe_ttft_sampled = False
     ttft_task: ProbeTask[bool] | None = None
@@ -933,7 +995,7 @@ def record_stream(
     interrupted_exc: Optional[BaseException] = None
 
     def _emit_chunk(wc: WireChunk) -> None:
-        nonlocal prev_rel_ms, sglang_prev, probe_ttft_sampled, ttft_task, ttft_deadline
+        nonlocal prev_rel_ms, sglang_prev, probe_ttft_sampled, ttft_task, ttft_deadline, capture_limited, written_bytes
         # Keep protocol control values intact for offline as well as live detection.
         if outgoing_secrets or is_gemini:
             wc = _scrub_wire_chunk(wc, resolved_dialect, outgoing_secrets)
@@ -952,10 +1014,16 @@ def record_stream(
                 tf.parse_error = code + separator + scrub_report_text(detail, outgoing_secrets)
             # Normalized values may decode escaping beyond the wire value's encoding.
             tf.norm = _scrub_normalized_data(tf.norm, resolved_dialect, outgoing_secrets)
-        frames.append(tf)
         if fh is not None:
-            fh.write(canonical_json_line(tf.to_dict()) + "\n")
+            line = canonical_json_line(tf.to_dict()) + "\n"
+            if len(line) > MAX_TRACE_LINE_BYTES or written_bytes + len(line) > MAX_TRACE_BYTES - summary_budget:
+                capture_limited = True
+                return
+            fh.write(line)
             fh.flush()
+            written_bytes += len(line)
+            frame_offsets.append(written_bytes)
+        frames.append(tf)
         if probe is not None and probe_pre_ok and not probe_ttft_sampled and frame_has_effective_payload(tf.norm):
             probe_ttft_sampled = True
             try:
@@ -968,15 +1036,37 @@ def record_stream(
             except Exception:
                 pass  # The frame has already been captured and flushed.
 
+    def _retain_chunks(chunks: List[WireChunk]) -> None:
+        nonlocal capture_limited
+        for chunk in chunks:
+            if len(frames) >= MAX_CAPTURE_FRAMES:
+                capture_limited = True
+                break
+            _emit_chunk(chunk)
+            if capture_limited:
+                break
+
+    def _capture_body(data: bytes) -> bool:
+        nonlocal bytes_read, capture_limited
+        remaining = MAX_CAPTURE_BYTES - bytes_read
+        bytes_read += len(data)
+        _retain_chunks(framer.feed(data[:remaining], time.monotonic_ns()))
+        capture_limited = capture_limited or len(data) > remaining
+        return not capture_limited
+
     try:
         if not resp.chunked:
             expected_len, cl_valid = _parse_content_length_headers(resp)
             socket_eof_clean = cl_valid
         if out_path is not None:
+            line = canonical_json_line(header.to_dict()) + "\n"
+            header_size = written_bytes = len(line)
+            if header_size > min(MAX_TRACE_LINE_BYTES, MAX_TRACE_BYTES - summary_budget):
+                raise RecorderError("The trace header exceeds the saved trace size limit.")
             out_p = Path(out_path)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             fh = out_p.open("w", encoding="utf-8", newline="\n")
-            fh.write(canonical_json_line(header.to_dict()) + "\n")
+            fh.write(line)
             fh.flush()
 
         try:
@@ -986,10 +1076,8 @@ def record_stream(
                         if not ok:
                             socket_eof_clean = False
                         break
-                    t_now = time.monotonic_ns()
-                    bytes_read += len(body_chunk)
-                    for wc in framer.feed(body_chunk, t_now):
-                        _emit_chunk(wc)
+                    if not _capture_body(body_chunk):
+                        break
             else:
                 while True:
                     to_read = 8192
@@ -1005,10 +1093,8 @@ def record_stream(
                         break
                     if not raw:
                         break
-                    t_now = time.monotonic_ns()
-                    bytes_read += len(raw)
-                    for wc in framer.feed(raw, t_now):
-                        _emit_chunk(wc)
+                    if not _capture_body(raw):
+                        break
 
                 if expected_len is not None and bytes_read != expected_len:
                     socket_eof_clean = False
@@ -1018,8 +1104,8 @@ def record_stream(
 
         # Always finalize trailing partial frames and summary so flushed evidence is never stranded
         t_end_ns = time.monotonic_ns()
-        for wc in framer.finish(t_end_ns):
-            _emit_chunk(wc)
+        if not capture_limited:
+            _retain_chunks(framer.finish(t_end_ns))
 
         probe_summary = None
         if probe is not None:
@@ -1036,29 +1122,53 @@ def record_stream(
 
                 probe_summary = _probe_payload(sample_eof)
         total_ms = round((t_end_ns - t0_ns) / 1_000_000.0, 3)
-        summary = assemble_summary(
-            header,
-            frames,
-            total_ms=total_ms,
-            socket_eof_clean=socket_eof_clean,
-            backend_probe_summary=probe_summary,
-        )
-        if outgoing_secrets or is_gemini:
-            # Reassembled text can recreate a reflected key split over multiple events.
-            summary.assembled = _scrub_normalized_data(summary.assembled, resolved_dialect, outgoing_secrets)
-            summary.assembled["content_utf8_bytes"] = safe_utf8_len(summary.assembled["content_text"])
-            summary.backend_probe = scrub_report_data(summary.backend_probe, outgoing_secrets)
-        if fh is not None:
-            fh.write(canonical_json_line(summary.to_dict()) + "\n")
-            fh.flush()
+        while True:
+            summary = assemble_summary(
+                header,
+                frames,
+                total_ms=total_ms,
+                socket_eof_clean=socket_eof_clean and not capture_limited,
+                backend_probe_summary=probe_summary,
+                ndjson=ndjson,
+            )
+            if capture_limited:
+                summary.assembled["protocol_violations"].append("capture_limit_exceeded")
+            if outgoing_secrets or is_gemini:
+                # Reassembled text can recreate a reflected key split over multiple events.
+                summary.assembled = _scrub_normalized_data(summary.assembled, resolved_dialect, outgoing_secrets)
+                summary.assembled["content_utf8_bytes"] = safe_utf8_len(summary.assembled["content_text"])
+                summary.backend_probe = scrub_report_data(summary.backend_probe, outgoing_secrets)
+            if fh is None:
+                break
+            line = canonical_json_line(summary.to_dict()) + "\n"
+            if len(line) <= min(MAX_TRACE_LINE_BYTES, MAX_TRACE_BYTES - written_bytes):
+                fh.write(line)
+                fh.flush()
+                break
+            capture_limited = True
+            # Keep a complete, readable prefix when serialization inflates the retained wire.
+            if probe_summary is not None:
+                probe_summary = None
+            elif frames:
+                keep = len(frames) // 2
+                del frames[keep:]
+                del frame_offsets[keep:]
+                written_bytes = frame_offsets[-1] if frame_offsets else header_size
+                fh.seek(written_bytes)
+                fh.truncate()
+            else:
+                raise RecorderError("The trace summary exceeds the saved trace size limit.")
     finally:
-        if fh is not None:
-            fh.close()
         try:
-            resp.close()
-        except Exception:
-            pass
-        conn.close()
+            if fh is not None:
+                fh.close()
+        finally:
+            try:
+                resp.close()
+            except OSError:
+                pass
+            finally:
+                conn.close()
 
     if interrupted_exc is not None:
         raise interrupted_exc

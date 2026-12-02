@@ -11,9 +11,7 @@ Catch silent `HTTP 200 OK` failures — truncated tool JSON, ghost thinking star
 
 [中文文档 (README.zh-CN.md)](https://github.com/ApacheWang/inferdiff/blob/main/README.zh-CN.md) · [PyPI (`inferdiff`)](https://pypi.org/project/inferdiff/) · [Releases](https://github.com/ApacheWang/inferdiff/releases)
 
-`v0.1.0` introduced OpenAI Chat and Responses canaries (`C1`–`C8`), trace recording, offline diffs, and HTML waterfalls. `v0.1.1` improved checks for thinking models and relays and added a GitHub Action. `v0.2.0` adds a live streaming proxy, Anthropic and Gemini canaries, KV and storage probes, A/B canary comparison, continuous monitoring, and offline replay with CI reports. See the [changelog](CHANGELOG.md).
-
-The v0.2 features below are unreleased. From a checkout of this branch, run `python -m pip install .` to use `0.2.0.dev0`.
+`v0.2.0` adds a streaming proxy and dashboard, stdin auditing, CI reports, Anthropic and Gemini canaries, and optional KV and storage probes. Install from a checkout with `python -m pip install .`. See the [changelog](CHANGELOG.md).
 
 ![inferdiff live relay doctor and GitHub Issue export demo](https://raw.githubusercontent.com/ApacheWang/inferdiff/main/assets/hero-demo.gif)
 
@@ -65,11 +63,32 @@ inferdiff proxy --upstream https://api.openai.com --save-dir ./traces --only-bre
 
 Set your OpenAI-compatible client's base URL to `http://127.0.0.1:8787/v1`. For Claude Code or a Gemini SDK, set `--upstream` to the provider's HTTPS origin and use `http://127.0.0.1:8787` as the client's base URL if it adds the versioned API path itself. Keep the credentials in your client configuration. The proxy forwards them upstream and redacts them from logs, captures, and status output.
 
-The proxy flushes streamed bytes as they arrive and runs `D1`–`D4` when the stream ends. Open `http://127.0.0.1:8787/_inferdiff/status` for JSON counters and recent request timings. Omit `--only-breaches` to capture passing streams too. Run `inferdiff audit` on any saved `.trace.jsonl` file to inspect its findings.
+The proxy forwards streamed bytes as they arrive and runs `D1`–`D4` when the stream ends. Open `http://127.0.0.1:8787/_inferdiff/` for recent requests, a frame timeline, findings, and redacted issue text. `/_inferdiff/status` serves the dashboard counters as JSON. `--no-ui` turns off the dashboard and event history. Omit `--only-breaches` to save passing streams too.
+
+```bash
+inferdiff proxy --upstream https://primary.example.com \
+  --fallback-url https://fallback.example.com --fallback-api-key env:FALLBACK_API_KEY
+```
+
+With a fallback configured, the proxy retries the request once after HTTP `429`, `502`, `503`, or `504`, or an eligible pre-response transport failure. For HTTP `200` streaming or chunked responses, it can also recover from a timeout or incomplete transport before the first body byte. Failover ends once the proxy receives body bytes or commits response headers to the client. The chosen response carries `X-Inferdiff-Upstream: primary` or `fallback`.
+
+Scrape `http://127.0.0.1:8787/_inferdiff/metrics` for request and failover counters, findings by detector and severity, active streams, and an effective TTFT histogram. Scrapes are available by default on loopback. Set `--metrics-token env:INFERDIFF_METRICS_TOKEN` to require a Bearer token or enable authenticated scrapes on a non-loopback bind. Disable the endpoint with `--no-metrics`. Import the [Grafana dashboard](examples/grafana-inferdiff-dashboard.json) and select your Prometheus data source.
+
+## Audit a Capture
+
+```bash
+inferdiff audit capture.sse --dialect openai-chat --expect-usage --strict
+inferdiff audit - --dialect openai-chat --sarif reports/audit.sarif --junit reports/audit.xml < capture.sse
+inferdiff audit traces/run.trace.jsonl --github-issue
+```
+
+Use `-` to read SSE, NDJSON, or `.trace.jsonl` from stdin. In PowerShell, run `cmd /c "inferdiff audit - --dialect openai-chat < capture.sse"` to pass the original bytes. The JSON, SARIF 2.1.0, JUnit XML, and GitHub Issue reports redact credentials. `--html` accepts a saved trace and writes the frame waterfall. `--expect-usage` checks whether a stream carried requested usage, and `--strict` makes P1 findings exit `3`.
+
+Traces keep observed wire frames and timing separate from server-reported token counts. Trace summaries use `unknown` for absent usage. The `.trace.jsonl` frame count measures observed protocol records.
 
 ## Single-File Offline HTML Frame Waterfall
 
-Every `diff --html`, `audit --html`, `doctor --html`, and `export --format html` command produces a self-contained, airgap-safe HTML5 + inline SVG report strictly under `80 KiB` with zero external CDN requests:
+Use `diff --html`, `audit --html` on a saved trace, `doctor --html`, or `export --format html` to write a self-contained report. The HTML and inline SVG work offline and fit within `80 KiB`.
 
 ![inferdiff single-file HTML frame waterfall for llama.cpp #30773](https://raw.githubusercontent.com/ApacheWang/inferdiff/main/assets/case1-waterfall.png)
 
@@ -114,15 +133,67 @@ inferdiff replay ./after --baseline ./before --out-json replay.json \
 
 Replay runs the current detectors over saved `.trace.jsonl` files locally. With `--baseline`, it matches traces by relative path across Windows and POSIX separators, runs pair checks on matches, and reports `NEW_BREACHES`, `FIXED_BREACHES`, and `UNCHANGED`. Missing, empty, or malformed input bundles exit `1`. New P0 findings exit `2`. `--strict` also gates P1 findings with exit `3`.
 
+`record` and raw `audit` limit captures to 32 MiB and 32,768 frames, with a 1 MiB limit per wire record. Saved traces allow 64 MiB, 32,768 frames, and 16 MiB per JSONL line. If a recording reaches its local capture or serialization budget, it exits `1` and preserves the captured prefix when possible. Offline gates reject that prefix as incomplete evidence. `replay` applies the byte and frame budgets across its inputs and accepts up to 1,024 trace files. The proxy keeps relaying bytes past its capture limit of 16 MiB decoded or 32,768 frames, and reports the capture as limited without an audit verdict. Proxy request metadata is capped at 4 MiB.
+
 ## Continuous Canary Monitoring
 
 ```bash
 inferdiff watch --base-url https://relay.example.com/v1 --model "$MODEL" \
   --profile relay --interval 60 --max-runs 10 --out-jsonl watch.jsonl \
-  --fail-on-breach
+  --prom-out watch.prom --metrics-port 0 --fail-on-breach
 ```
 
 `watch` runs `doctor` on a schedule. Add `--webhook-url "$INFERDIFF_WEBHOOK"` to send failure and recovery notifications to a generic JSON, Feishu, or Lark webhook. `--cooldown` controls how often it repeats failure alerts. Leave out `--max-runs` for continuous monitoring.
+
+`--prom-out` atomically replaces a Prometheus textfile after each cycle. `--metrics-port` serves the latest snapshot at `/metrics` on loopback, and port `0` selects an available port and prints the scrape URL. The snapshot includes health, grade, probe results, effective TTFT, and the last-check timestamp.
+
+## Test Streaming Contracts with pytest
+
+The SDK works with the standard library. Import `assert_sse_honest` for captured SSE or `assert_endpoint_honest` to run live doctor probes and check a minimum grade.
+
+```python
+from pathlib import Path
+
+from inferdiff.testing import assert_sse_honest
+
+assert_sse_honest(Path("capture.sse").read_text(encoding="utf-8"), dialect="openai-chat")
+```
+
+Install pytest in your test environment and opt in through `conftest.py`.
+
+```python
+# conftest.py
+pytest_plugins = ["inferdiff.pytest_plugin"]
+```
+
+```python
+# test_stream.py
+from pathlib import Path
+
+def test_saved_stream(assert_sse_honest):
+    capture = Path("capture.sse").read_text(encoding="utf-8")
+    assert_sse_honest(capture, dialect="openai-chat")
+```
+
+The plugin also exposes `assert_endpoint_honest` as a fixture. Pass `expect_usage=True` for an SSE capture whose request asked for usage. The assertions raise `InferdiffAssertionError` with a redacted report if a check fails.
+
+## Scaffold CI and Generate a Badge
+
+```bash
+inferdiff init --target github-actions --endpoint https://relay.example.com/v1 --model model-id
+inferdiff init --target gitlab-ci --stdout
+inferdiff init --target pre-commit
+inferdiff doctor http://127.0.0.1:8080/v1 --json > doctor.json
+inferdiff badge doctor.json --out inferdiff.svg --label "Wire health"
+```
+
+`init` writes a canary workflow, a GitLab CI include, or an offline replay hook. Set the CI secret `LLM_API_KEY` for authenticated endpoints. `--stdout` previews the generated configuration. Pass `--output` for a custom file or `--force` to replace an existing file. `badge` turns doctor summary JSON into a self-contained grade SVG and accepts `-` for stdin.
+
+## Local HTTP 200 Fault Benchmark
+
+Run `python benchmarks/run_fault_matrix.py` from a checkout. The local stdlib origin needs no API keys. The Windows 10 / Python 3.12 run matched **15/15 injected faults** and **5/5 healthy controls** across five dialects. Both pre-body failover cases recovered.
+
+Across 10,000 paired SSE frames, added proxy delivery time was **318,614.6 / 593,958.4 / 607,899.9 µs** at p50 / p95 / p99. The burst saturated the proxy on this Windows loopback run, with 19,808 frames/s direct and 5,212 frames/s proxied. The delivery timings include queueing and buffering. Fresh `inferdiff --help` processes took **385.7 / 678.7 / 678.7 ms** over 15 launches. See the [full matrix and measurement method](benchmarks/RESULTS.md).
 
 ## Recording, Side-by-Side Comparison & Bundled Examples
 
@@ -158,11 +229,11 @@ inferdiff diff examples/case3_sglang_8_of_8000_short_gen/baseline.trace.jsonl \
 
 ## GitHub Action (CI Gate + HTML Waterfall Artifact)
 
-Use `ApacheWang/inferdiff@v0.1.1` directly in GitHub Actions to run a live `doctor` check or offline `diff` regression gate and automatically attach the `<80 KiB` HTML waterfall artifact:
+Use `ApacheWang/inferdiff@v0.2.0` in GitHub Actions to run a live `doctor` check or offline `diff` regression gate and attach the HTML waterfall.
 
 ```yaml
 - name: Run inferdiff wire gate
-  uses: ApacheWang/inferdiff@v0.1.1
+  uses: ApacheWang/inferdiff@v0.2.0
   with:
     url: http://127.0.0.1:8080/v1
     profile: full
@@ -170,11 +241,11 @@ Use `ApacheWang/inferdiff@v0.1.1` directly in GitHub Actions to run a live `doct
     html-out: inferdiff-report.html
 ```
 
-The v0.2 Action also accepts the optional `sarif-output` and `junit-output` paths in both `doctor` and `diff` mode. For example, after checking out the v0.2 source in a workflow, use its local Action:
+Set `sarif-output` and `junit-output` in either mode to write CI reports. This example audits two saved traces.
 
 ```yaml
 - name: Run inferdiff wire gate with CI reports
-  uses: ./
+  uses: ApacheWang/inferdiff@v0.2.0
   with:
     before-trace: traces/baseline.trace.jsonl
     after-trace: traces/target.trace.jsonl
@@ -182,7 +253,7 @@ The v0.2 Action also accepts the optional `sarif-output` and `junit-output` path
     junit-output: reports/inferdiff.xml
 ```
 
-At the default `version: "0.1.1"`, setting either report path installs the package bundled with the Action. An explicit PyPI version for report generation should support `--out-sarif` and `--out-junit`. The `upload-artifact` input uploads the HTML waterfall. Upload the SARIF and JUnit files separately if your workflow needs them.
+The default `version: bundled` installs the package from the Action checkout. Use `version: ""` for the latest PyPI release or a version such as `version: "0.2.0"` to pin it. `upload-artifact` controls the HTML artifact. Upload SARIF and JUnit separately when your workflow needs them.
 
 The CLI accepts `--out-sarif` (SARIF 2.1.0) and `--out-junit` (JUnit XML) on `doctor`, `audit`, `diff`, and `replay`. `compare` also accepts `--out-junit`.
 

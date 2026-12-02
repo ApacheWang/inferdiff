@@ -13,9 +13,7 @@
 
 [English Documentation (README.md)](README.md) · [PyPI (`inferdiff`)](https://pypi.org/project/inferdiff/) · [Releases](https://github.com/ApacheWang/inferdiff/releases)
 
-`v0.1.0` 提供 OpenAI Chat 和 Responses 探针（`C1`–`C8`）、轨迹录制、离线差异检查和 HTML 瀑布图。`v0.1.1` 改进了思考模型与中转网关的检查，并加入 GitHub Action。`v0.2.0` 增加实时流式代理、Anthropic 和 Gemini 探针、KV 与存储探针、A/B 探针对比、持续监测，以及带 CI 报告的离线回放。详见[变更日志](CHANGELOG.md)。
-
-下文的 v0.2 功能尚未发布。检出此分支后运行 `python -m pip install .`，即可安装开发版 `0.2.0.dev0`。
+`v0.2.0` 加入实时流式代理和面板、stdin 审计、CI 报告、Anthropic 和 Gemini 探针，以及可选的 KV 与存储探针。检出源码后可运行 `python -m pip install .` 安装。详见[变更日志](CHANGELOG.md)。
 
 ![inferdiff 实时中转体检与 25 行 GitHub Issue 导出演示](assets/hero-demo.gif)
 
@@ -65,11 +63,32 @@ inferdiff proxy --upstream https://api.openai.com --save-dir ./traces --only-bre
 
 将 OpenAI 兼容客户端的 Base URL 设为 `http://127.0.0.1:8787/v1`。使用 Claude Code 或 Gemini SDK 时，将 `--upstream` 改为对应服务商的 HTTPS 地址。如果客户端会自行拼接带版本号的 API 路径，Base URL 填 `http://127.0.0.1:8787` 即可。密钥照常配置在客户端。代理会转发鉴权信息，并对日志、抓包文件和状态输出脱敏。
 
-代理收到流式数据后立即转发，在流结束时运行 `D1`–`D4`。访问 `http://127.0.0.1:8787/_inferdiff/status` 可查看 JSON 格式的计数和近期请求耗时。省略 `--only-breaches` 也会保存通过检查的流。用 `inferdiff audit` 可复查已保存的 `.trace.jsonl` 文件。
+代理收到流式数据后立即转发，在流结束时运行 `D1`–`D4`。打开 `http://127.0.0.1:8787/_inferdiff/` 可查看近期请求、帧时间线、审计结果和脱敏后的 Issue 文本。`/_inferdiff/status` 提供 JSON 格式的计数。`--no-ui` 关闭面板和内存中的事件记录。省略 `--only-breaches` 也会保存通过检查的流。
+
+```bash
+inferdiff proxy --upstream https://primary.example.com \
+  --fallback-url https://fallback.example.com --fallback-api-key env:FALLBACK_API_KEY
+```
+
+配置备用上游后，代理在主上游返回 HTTP `429`、`502`、`503`、`504`，或响应前发生符合条件的传输故障时，会向备用上游重放一次请求。对于 HTTP `200` 的流式响应或分块响应，首个正文数据字节抵达前的超时或传输中断也能触发切换。一旦收到正文数据或向客户端发出响应头，就固定本次请求的上游。响应头 `X-Inferdiff-Upstream` 会标明 `primary` 或 `fallback`。
+
+Prometheus 抓取地址为 `http://127.0.0.1:8787/_inferdiff/metrics`，包含请求和切换次数、按检测器和严重级别统计的结果、正在转发的流数量，以及有效 TTFT 直方图。默认在回环地址上开放。用 `--metrics-token env:INFERDIFF_METRICS_TOKEN` 要求 Bearer 鉴权，或在非回环地址上启用带鉴权的抓取。`--no-metrics` 关闭该端点。导入 [Grafana 面板](examples/grafana-inferdiff-dashboard.json) 后选择 Prometheus 数据源。
+
+## 审计抓包文件
+
+```bash
+inferdiff audit capture.sse --dialect openai-chat --expect-usage --strict
+inferdiff audit - --dialect openai-chat --sarif reports/audit.sarif --junit reports/audit.xml < capture.sse
+inferdiff audit traces/run.trace.jsonl --github-issue
+```
+
+用 `-` 从 stdin 读取 SSE、NDJSON 或 `.trace.jsonl`。在 PowerShell 中可用 `cmd /c "inferdiff audit - --dialect openai-chat < capture.sse"` 保留文件的原始字节。JSON、SARIF 2.1.0、JUnit XML 和 GitHub Issue 报告会对凭据脱敏。`--html` 从已保存的轨迹生成帧瀑布图。`--expect-usage` 检查响应是否带有请求所要求的用量数据，`--strict` 让 P1 问题以退出码 `3` 返回。
+
+轨迹分别记录实际观测到的协议帧和时间，以及服务端报告的 Token 用量。服务端未提供的统计在轨迹汇总中标记为 `unknown`。帧数只统计观测到的协议记录。
 
 ## 内网秒开的单文件 HTML 帧级瀑布图
 
-所有 `diff --html`、`audit --html`、`doctor --html` 与 `export --format html` 均生成体积严格小于 `80 KiB`、零外链的单文件 HTML5 + 内联 SVG 报告：
+用 `diff --html`、`audit --html`（已保存的轨迹）、`doctor --html` 或 `export --format html` 生成单文件报告。HTML 和内联 SVG 可离线打开，文件大小控制在 `80 KiB` 以内。
 
 ![inferdiff 单文件 HTML 帧瀑布图（llama.cpp #30773 案例）](assets/case1-waterfall.png)
 
@@ -97,7 +116,7 @@ inferdiff compare \
 
 inferdiff watch --base-url https://relay.example.com/v1 --model "$MODEL" \
   --profile relay --interval 60 --max-runs 10 --out-jsonl watch.jsonl \
-  --fail-on-breach
+  --prom-out watch.prom --metrics-port 0 --fail-on-breach
 
 inferdiff replay ./after --baseline ./before --out-json replay.json \
   --out-sarif replay.sarif --out-junit replay.xml --out-html replay.html
@@ -107,7 +126,59 @@ inferdiff replay ./after --baseline ./before --out-json replay.json \
 
 `watch` 定时执行体检，省略 `--max-runs` 时持续运行。用 `--webhook-url "$INFERDIFF_WEBHOOK"` 可通过通用 JSON、飞书或 Lark Webhook 接收故障和恢复通知。`--cooldown` 控制重复故障通知的间隔。
 
+`--prom-out` 在每轮检查后原子替换 Prometheus 文本文件。`--metrics-port` 通过回环地址上的 `/metrics` 提供最新快照，使用 `0` 会自动选择可用端口并打印抓取地址。快照记录健康状态、评级、探针结果、有效 TTFT 和最近一次检查时间。
+
 `replay` 可检查单个 `.trace.jsonl` 文件或整个目录。`--baseline` 按相对路径匹配轨迹，兼容 Windows 和 POSIX 路径分隔符，并区分新增、修复与未变化的问题。输入缺失、目录为空或轨迹格式有误时，退出码为 `1`。新增 P0 问题退出码为 `2`。使用 `--strict` 时，新增 P1 问题退出码为 `3`。
+
+`record` 和原始流 `audit` 的上限为 32 MiB 和 32,768 帧，单条协议记录上限为 1 MiB。单份轨迹可包含 64 MiB、32,768 帧，单行 JSONL 上限为 16 MiB。录制达到本地捕获或序列化上限时退出码为 `1`，并尽量保留已捕获的片段。离线检查会将该片段视为证据不足。`replay` 按全部输入合计字节数和帧数，最多接受 1,024 份轨迹。代理捕获超过 16 MiB 解码数据或 32,768 帧时仍会继续转发，并将判定状态标为超出捕获上限。代理最多保留 4 MiB 请求元数据。
+
+## 在 pytest 中检查流式协议
+
+`inferdiff.testing` 只使用标准库。`assert_sse_honest` 检查已捕获的 SSE，`assert_endpoint_honest` 则运行在线探针并检查是否达到指定评级。
+
+```python
+from pathlib import Path
+
+from inferdiff.testing import assert_sse_honest
+
+assert_sse_honest(Path("capture.sse").read_text(encoding="utf-8"), dialect="openai-chat")
+```
+
+在测试环境中安装 pytest，再通过 `conftest.py` 启用插件。
+
+```python
+# conftest.py
+pytest_plugins = ["inferdiff.pytest_plugin"]
+```
+
+```python
+# test_stream.py
+from pathlib import Path
+
+def test_saved_stream(assert_sse_honest):
+    capture = Path("capture.sse").read_text(encoding="utf-8")
+    assert_sse_honest(capture, dialect="openai-chat")
+```
+
+插件也提供 `assert_endpoint_honest` fixture。原请求要求返回用量时，可传入 `expect_usage=True`。检查失败会抛出带脱敏报告的 `InferdiffAssertionError`。
+
+## 生成 CI 配置和评级徽章
+
+```bash
+inferdiff init --target github-actions --endpoint https://relay.example.com/v1 --model model-id
+inferdiff init --target gitlab-ci --stdout
+inferdiff init --target pre-commit
+inferdiff doctor http://127.0.0.1:8080/v1 --json > doctor.json
+inferdiff badge doctor.json --out inferdiff.svg --label "Wire health"
+```
+
+`init` 可生成 GitHub Actions 工作流、GitLab CI include 文件或离线回放的 pre-commit hook。需要鉴权时，将密钥配置为 `LLM_API_KEY`。`--stdout` 预览生成的配置，`--output` 指定文件路径，`--force` 覆盖已有文件。`badge` 将 `doctor` 的 JSON 结果转成独立的 SVG 评级徽章，也可用 `-` 从 stdin 读取。
+
+## 本地 HTTP 200 故障基准
+
+在仓库目录运行 `python benchmarks/run_fault_matrix.py`。测试使用本地标准库 HTTP 服务，无需 API 密钥。在 Windows 10、Python 3.12 上，五种协议的 **15/15 个故障**和 **5/5 个正常对照**均符合预期，两种首个正文字节前的故障也都通过备用上游恢复。
+
+对 10,000 个配对 SSE 帧测得的代理交付增量，p50 / p95 / p99 分别为 **318,614.6 / 593,958.4 / 607,899.9 µs**。这次 Windows 回环突发测试使代理达到饱和，直连吞吐为每秒 19,808 帧，经代理为每秒 5,212 帧。交付耗时包含排队和缓冲。启动 15 次新进程运行 `inferdiff --help`，p50 / p95 / p99 为 **385.7 / 678.7 / 678.7 ms**。详见[完整矩阵和测量方法](benchmarks/RESULTS.md)。
 
 ## 非侵入式 KV 与存储探针
 
@@ -115,11 +186,11 @@ inferdiff replay ./after --baseline ./before --out-json replay.json \
 
 ## GitHub Action 集成（CI 门禁 + 自动上传 HTML 瀑布图）
 
-在工作流中直接引用 `ApacheWang/inferdiff@v0.1.1`，即可对在线推理端点或离线双轨迹跑回归门禁并自动归档 `<80 KiB` 单文件 HTML 瀑布图：
+在工作流中引用 `ApacheWang/inferdiff@v0.2.0`，可执行在线 `doctor` 检查或离线 `diff` 门禁，并归档 HTML 瀑布图。
 
 ```yaml
 - name: Run inferdiff wire gate
-  uses: ApacheWang/inferdiff@v0.1.1
+  uses: ApacheWang/inferdiff@v0.2.0
   with:
     url: http://127.0.0.1:8080/v1
     profile: full
@@ -127,11 +198,11 @@ inferdiff replay ./after --baseline ./before --out-json replay.json \
     html-out: inferdiff-report.html
 ```
 
-v0.2 的 Action 在 `doctor` 和 `diff` 模式下均可通过 `sarif-output`、`junit-output` 写入 CI 报告。工作流检出 v0.2 源码后，可使用本地 Action。
+两种模式都可用 `sarif-output` 和 `junit-output` 写入 CI 报告。下面的示例检查两份已保存的轨迹。
 
 ```yaml
 - name: Run inferdiff wire gate with CI reports
-  uses: ./
+  uses: ApacheWang/inferdiff@v0.2.0
   with:
     before-trace: traces/baseline.trace.jsonl
     after-trace: traces/target.trace.jsonl
@@ -139,7 +210,7 @@ v0.2 的 Action 在 `doctor` 和 `diff` 模式下均可通过 `sarif-output`、`
     junit-output: reports/inferdiff.xml
 ```
 
-使用默认的 `version: "0.1.1"` 并设置任一报告路径时，Action 会安装随源码提供的版本。若指定 PyPI 上的其他版本，请选择支持报告参数的版本。`upload-artifact` 上传 HTML 瀑布图，SARIF 和 JUnit 文件可由工作流另行上传。
+默认的 `version: bundled` 安装 Action 随附的源码。设置 `version: ""` 可安装 PyPI 的最新版本，也可以用 `version: "0.2.0"` 固定版本。`upload-artifact` 控制 HTML 瀑布图的上传，SARIF 和 JUnit 文件可由工作流另行上传。
 
 命令行也支持报告导出。`doctor`、`audit`、`diff` 和 `replay` 可使用 `--out-sarif`（SARIF 2.1.0）和 `--out-junit`（JUnit XML），`compare` 支持 `--out-junit`。
 

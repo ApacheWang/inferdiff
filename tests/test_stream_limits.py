@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from inferdiff.audit_cmd import audit_capture, read_capture
-from inferdiff.detectors import audit_trace
-from inferdiff.recorder import NDJSONFramer, SSEFramer, _iter_chunked_body_strict, record_stream
+from inferdiff.cli import main
+from inferdiff.recorder import NDJSONFramer, RecorderError, SSEFramer, _iter_chunked_body_strict, record_stream
 from inferdiff.replay import run_replay
 from inferdiff.schema import TraceSchemaError, load_trace
 
@@ -124,25 +125,34 @@ class StreamLimitTests(unittest.TestCase):
             with self.assertRaisesRegex(TraceSchemaError, "record byte limit"):
                 load_trace(_EXAMPLE)
 
-    def test_live_recording_stops_at_frame_limit_with_p0_and_no_invented_frame(self):
+    def test_live_recording_raises_a_local_io_error_at_the_frame_limit(self):
         with _capture_server(_CHAT, "text/event-stream") as url, patch(
             "inferdiff.recorder.MAX_CAPTURE_FRAMES", 1
         ):
-            doc = record_stream(url=url + "/v1/chat/completions", request_body={"model": "test"})
-        self.assertEqual(len(doc.frames), 1)
-        self.assertFalse(doc.summary.eof_clean)
-        self.assertIn("capture_limit_exceeded", doc.summary.assembled["protocol_violations"])
-        self.assertIn("D4", {finding.detector_id for finding in audit_trace(doc)})
+            with self.assertRaisesRegex(RecorderError, "local capture limit"):
+                record_stream(url=url + "/v1/chat/completions", request_body={"model": "test"})
 
-    def test_recording_uses_saved_trace_budget_and_keeps_a_readable_prefix(self):
+    def test_local_capture_limit_keeps_readable_prefix_but_rejects_protocol_verdicts(self):
         frame = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
         body = frame * 20 + _CHAT
         with tempfile.TemporaryDirectory() as directory, _capture_server(body, "text/event-stream") as url:
             path = Path(directory) / "capture.trace.jsonl"
-            with patch("inferdiff.recorder.MAX_TRACE_BYTES", 5000, create=True):
-                record_stream(url=url + "/v1/chat/completions", request_body={"model": "test"}, out_path=path)
+            request = Path(directory) / "request.json"
+            request.write_text('{"model":"test"}', encoding="utf-8")
+            with patch("inferdiff.recorder.MAX_TRACE_BYTES", 5000):
+                self._assert_cli_limit_error(
+                    "record", "--url", url + "/v1/chat/completions", "--request", str(request), "--out", str(path),
+                )
             self.assertLessEqual(path.stat().st_size, 5000)
-            self.assertFalse(load_trace(path).summary.eof_clean)
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            summary = records[-1]
+            self.assertTrue(summary["capture_limited"])
+            self.assertFalse(summary["eof_clean"])
+            self.assertEqual(summary["total_frames"], len(records) - 2)
+            self.assertTrue(all(record["type"] == "frame" and not record["parse_error"] for record in records[1:-1]))
+            self._assert_cli_limit_error("audit", str(path), "--json", "--strict")
+            self._assert_cli_limit_error("replay", str(path), "--strict")
+            self._assert_cli_limit_error("diff", str(_EXAMPLE), str(path), "--json")
 
     def test_audit_accepts_saved_traces_larger_than_raw_wire_capture_limit(self):
         with patch("inferdiff._sse_contract.MAX_CAPTURE_BYTES", 32):
@@ -182,3 +192,10 @@ class StreamLimitTests(unittest.TestCase):
     def _audit(self, raw: bytes) -> dict:
         report, _, _ = audit_capture(raw, dialect="auto", expect_usage=False, strict=True, only=None)
         return report
+
+    def _assert_cli_limit_error(self, *args: str) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(list(args)), 1, (out.getvalue(), err.getvalue()))
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("local capture limit", err.getvalue())

@@ -302,6 +302,7 @@ class TraceSummary:
     assembled: Dict[str, Any]
     backend_probe: Optional[Dict[str, Any]] = None
     type: str = "summary"
+    capture_limited: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -313,6 +314,8 @@ class TraceSummary:
         }
         if self.backend_probe is not None:
             out["backend_probe"] = self.backend_probe
+        if self.capture_limited:
+            out["capture_limited"] = True
         return out
 
 
@@ -961,6 +964,8 @@ def parse_trace(lines: Iterable[str], *, source: str, max_frames: int = MAX_TRAC
     sum_obj = records[-1]
     if sum_obj.get("type") != "summary":
         raise TraceSchemaError(f"{src}: last record must have type='summary'")
+    if "capture_limited" in sum_obj and _require_type(sum_obj, "capture_limited", bool, f"{src}:summary"):
+        raise TraceSchemaError(f"{src}: recorder stopped at a local capture limit and the trace is incomplete.")
     eof_clean = _require_type(sum_obj, "eof_clean", bool, f"{src}:summary")
     total_frames = _require_type(sum_obj, "total_frames", int, f"{src}:summary")
     timing = _require_type(sum_obj, "timing", dict, f"{src}:summary")

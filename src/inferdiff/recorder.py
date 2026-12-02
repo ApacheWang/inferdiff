@@ -1131,8 +1131,7 @@ def record_stream(
                 backend_probe_summary=probe_summary,
                 ndjson=ndjson,
             )
-            if capture_limited:
-                summary.assembled["protocol_violations"].append("capture_limit_exceeded")
+            summary.capture_limited = capture_limited
             if outgoing_secrets or is_gemini:
                 # Reassembled text can recreate a reflected key split over multiple events.
                 summary.assembled = _scrub_normalized_data(summary.assembled, resolved_dialect, outgoing_secrets)
@@ -1172,6 +1171,8 @@ def record_stream(
 
     if interrupted_exc is not None:
         raise interrupted_exc
+    if capture_limited:
+        raise RecorderError("Recorder stopped at a local capture limit.")
 
     assert summary is not None
     return TraceDocument(header=header, frames=frames, summary=summary)

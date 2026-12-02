@@ -251,6 +251,7 @@ class TestProbes(unittest.TestCase):
                     finally:
                         release.set()
 
+    @patch("inferdiff.probes.proc_io._SAMPLE_BUDGET", 2.0)
     def test_proc_identity_and_unobserved_or_late_ttft(self):
         with tempfile.TemporaryDirectory() as root:
             update = proc_fixture(root)
@@ -369,6 +370,7 @@ class TestProbes(unittest.TestCase):
         self.assertIsNone(counter_delta(None, 2))
         self.assertIsNone(sum_deltas([10**308, 10**308, 1.0]))
 
+    @patch("inferdiff.probes.proc_io._SAMPLE_BUDGET", 2.0)
     def test_proc_windows_and_degradation(self):
         with tempfile.TemporaryDirectory() as root:
             update = proc_fixture(root)

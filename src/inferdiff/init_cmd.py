@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
+from . import __version__
 from ._urls import RecorderError, validate_url
 from .redact import extract_url_secret_values, redact_secret_text
 
@@ -30,9 +31,9 @@ jobs:
   canary:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run inferdiff canary
-        uses: ApacheWang/inferdiff@v0
+        uses: ApacheWang/inferdiff@v%(version)s
         with:
           url: %(endpoint)s
           model: %(model)s
@@ -47,7 +48,7 @@ jobs:
           sarif_file: inferdiff.sarif
       - name: Upload JUnit report
         if: always() && hashFiles('inferdiff-junit.xml') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: inferdiff-junit
           path: inferdiff-junit.xml
@@ -137,7 +138,7 @@ def render_init_config(target: str, *, endpoint: str, model: str, profile: str) 
 
     # A JSON string is also a quoted YAML scalar. Substitutions stay out of shell scripts.
     scalars = {name: json.dumps(value, ensure_ascii=False) for name, value in values.items()}
-    return path, template % {**scalars, "profile": profile}
+    return path, template % {**scalars, "profile": profile, "version": __version__}
 
 
 def write_init_config(path: Path, content: str, *, force: bool) -> None:

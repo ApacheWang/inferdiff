@@ -60,9 +60,9 @@ inputs:
     required: false
     default: "inferdiff-waterfall"
   version:
-    description: "inferdiff PyPI version to install (empty installs latest). With report paths, the 0.1.1 default uses the Action's bundled package."
+    description: "Use the package bundled with this Action, pin a PyPI version, or leave empty for the latest PyPI release."
     required: false
-    default: "0.1.1"
+    default: "bundled"
 
 outputs:
   exit-code:
@@ -76,7 +76,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python 3.12
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.12"
 
@@ -84,15 +84,13 @@ runs:
       shell: bash
       env:
         INFERDIFF_VERSION: ${{ inputs.version }}
-        INPUT_SARIF: ${{ inputs.sarif-output }}
-        INPUT_JUNIT: ${{ inputs.junit-output }}
       run: |
-        if [[ "${INFERDIFF_VERSION}" == "0.1.1" && ( -n "${INPUT_SARIF}" || -n "${INPUT_JUNIT}" ) ]]; then
-          python -m pip install --quiet "${GITHUB_ACTION_PATH}"
+        if [[ "${INFERDIFF_VERSION}" == "bundled" ]]; then
+          python -m pip install --quiet --no-deps "${GITHUB_ACTION_PATH}"
         elif [[ -n "${INFERDIFF_VERSION}" ]]; then
-          python -m pip install --quiet "inferdiff==${INFERDIFF_VERSION}"
+          python -m pip install --quiet --no-deps "inferdiff==${INFERDIFF_VERSION}"
         else
-          python -m pip install --quiet inferdiff
+          python -m pip install --quiet --no-deps inferdiff
         fi
 
     - name: Run inferdiff gate
@@ -142,7 +140,7 @@ runs:
 
     - name: Upload HTML frame waterfall artifact
       if: always() && inputs.upload-artifact == 'true'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}
         path: ${{ inputs.html-out }}

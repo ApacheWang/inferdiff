@@ -14,6 +14,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from inferdiff import __version__
 from inferdiff.cli import main
 
 
@@ -44,7 +45,7 @@ class InitCommandTests(unittest.TestCase):
 
             self.assertEqual(rc, 0, error)
             self.assertEqual(error, "")
-            self.assertIn("ApacheWang/inferdiff@v0", content)
+            self.assertIn(f"ApacheWang/inferdiff@v{__version__}\n", content)
             self.assertEqual(list(Path.cwd().iterdir()), [])
 
     def test_each_target_writes_its_default_path(self):
@@ -65,7 +66,7 @@ class InitCommandTests(unittest.TestCase):
             path = Path(directory) / "custom" / "canary.yml"
             rc, _, error = _cli("init", "--output", str(path))
             self.assertEqual(rc, 0, error)
-            self.assertIn("ApacheWang/inferdiff@v0", path.read_text(encoding="utf-8"))
+            self.assertIn(f"ApacheWang/inferdiff@v{__version__}\n", path.read_text(encoding="utf-8"))
 
             path.write_text("existing configuration\n", encoding="utf-8")
             rc, _, error = _cli("init", "--output", str(path))
@@ -87,8 +88,8 @@ class InitCommandTests(unittest.TestCase):
         self.assertEqual(rc, 0, error)
         self.assertRegex(content, r"(?m)^on:\n  schedule:\n    - cron: [^\n]+\n  workflow_dispatch:")
         self.assertRegex(content, r"(?m)^permissions:\n(?:  [^\n]+\n)*  security-events: write$")
-        action = re.search(r"(?m)^        uses: ApacheWang/inferdiff@v0\n        with:\n((?:          [^\n]+\n)+)",
-                           content)
+        action_ref = re.escape(f"ApacheWang/inferdiff@v{__version__}")
+        action = re.search(rf"(?m)^        uses: {action_ref}\n        with:\n((?:          [^\n]+\n)+)", content)
         self.assertIsNotNone(action)
         inputs = dict(line.strip().split(": ", 1) for line in action.group(1).splitlines())
         self.assertEqual(json.loads(inputs["url"]), endpoint)
@@ -98,7 +99,7 @@ class InitCommandTests(unittest.TestCase):
         self.assertIn("always()", content)
         self.assertRegex(content, rf"(?m)^        uses: github/codeql-action/upload-sarif@v4\n"
                          rf"        with:\n          sarif_file: {re.escape(inputs['sarif-output'])}$")
-        self.assertRegex(content, rf"(?m)^        uses: actions/upload-artifact@v4\n"
+        self.assertRegex(content, rf"(?m)^        uses: actions/upload-artifact@v7\n"
                          rf"        with:\n          name: [^\n]+\n          path: {re.escape(inputs['junit-output'])}$")
 
     def test_gitlab_job_uses_literal_variables_and_junit_report(self):

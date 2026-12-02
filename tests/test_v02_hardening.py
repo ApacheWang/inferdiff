@@ -324,13 +324,13 @@ class ActionHardeningTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1]
         cls.action = (path / "action.yml").read_text(encoding="utf-8")
 
-    def test_action_preserves_legacy_inputs_and_defaults(self):
+    def test_action_preserves_gate_defaults_and_uses_the_bundled_release(self):
         inputs = self.action.split("\ninputs:\n", 1)[1].split("\noutputs:\n", 1)[0]
         defaults = dict(re.findall(r'^  ([\w-]+):\n(?:    .+\n)*?    default: "([^"]*)"$', inputs, re.M))
         legacy = {
             "url": "", "model": "", "api-key": "", "profile": "quick", "strict": "false",
             "before-trace": "", "after-trace": "", "fail-on": "p0", "html-out": "inferdiff-report.html",
-            "upload-artifact": "true", "artifact-name": "inferdiff-waterfall", "version": "0.1.1",
+            "upload-artifact": "true", "artifact-name": "inferdiff-waterfall", "version": "bundled",
         }
         for name, default in legacy.items():
             with self.subTest(name=name):
@@ -352,7 +352,8 @@ class ActionHardeningTests(unittest.TestCase):
         self.assertIn('args=(doctor ', runs)
         self.assertIn('inferdiff diff ', runs)
         self.assertEqual(runs.count('"${report_args[@]}"'), 2)
-        self.assertIn('python -m pip install --quiet "${GITHUB_ACTION_PATH}"', runs)
+        self.assertIn('[[ "${INFERDIFF_VERSION}" == "bundled" ]]', runs)
+        self.assertIn('python -m pip install --quiet --no-deps "${GITHUB_ACTION_PATH}"', runs)
 
 
 class ProtocolCredentialHardeningTests(unittest.TestCase):

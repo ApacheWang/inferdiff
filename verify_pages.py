@@ -187,7 +187,7 @@ const quickstarts = [
   ['pipe', 'Unix Pipe', 'curl -sN https://api.example/v1/chat/completions ... | inferdiff audit -', 'Unix 管道'],
   ['node', 'Node / TS', 'npx inferdiff-js proxy --upstream https://api.example/v1', 'Node / TS 代理'],
   ['pytest', 'pytest SDK', 'from inferdiff.testing import assert_sse_honest, assert_endpoint_honest', 'pytest 测试'],
-  ['actions', 'GitHub Actions', 'uses: ApacheWang/inferdiff@v0', 'GitHub 工作流'],
+  ['actions', 'GitHub Actions', 'uses: ApacheWang/inferdiff@v0.2.0', 'GitHub 工作流'],
   ['chaos', 'Local Chaos', 'inferdiff-chaos --scenario c1-responses-lie', '本地故障模拟'],
 ];
 const openaiProbes = Array.from({ length: 8 }, (_, index) => 'C' + (index + 1));
@@ -520,9 +520,15 @@ async function testPage() {
     assert.ok(hubLinks.some(link => link.href === owner + repo), repo + ' hub link');
   }
   assert.ok(hubLinks.some(link => link.href === '#quickstart'), 'Cloud links to the local CLI quickstart');
+  const allowedExtra = ['https://pypi.org/project/inferdiff/'];
   for (const link of [...document.querySelectorAll('a'), ...proxyLinks]) {
     if (!link.href || link.href.startsWith('#')) continue;
-    assert.ok(repos.some(repo => link.href === owner + repo || link.href.startsWith(owner + repo + '/')), link.href);
+    const isDemo = /^demos\/[a-z0-9-]+\.html$/.test(link.href);
+    assert.ok(
+      isDemo || allowedExtra.includes(link.href)
+        || repos.some(repo => link.href === owner + repo || link.href.startsWith(owner + repo + '/')),
+      link.href
+    );
     assert.equal(link.target, '_blank');
     assert.ok(['noopener', 'noreferrer'].every(token => link.rel.split(/\s+/).includes(token)), link.href);
   }
@@ -748,7 +754,7 @@ async function main() {
       assert.equal(await evaluate('innerWidth'), width);
       assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'page overflows at ' + width);
       await testControls(width, false);
-      assert.match(await evaluate(probe('[data-probe-id="C10"]') + '.textContent'), /v0\.2.*Preview/i);
+      assert.match(await evaluate(probe('[data-probe-id="C10"]') + '.textContent'), /v0\.2|gemini/i);
       assert.ok(await evaluate(probe('[data-variant="before"]') + '.getAttribute("aria-pressed") === "true"'));
       assert.equal(await evaluate(probe('#replay-app .inspector-event') + '.textContent'), 'response.completed');
       assert.match(await evaluate(probe('#replay-app .finding-copy') + '.textContent'), /arguments\.done/);
@@ -1099,6 +1105,21 @@ def verify(root):
     scripts.extend((path.name, source, "") for path, source in sources.items()
                    if path.suffix.lower() == ".js" and path not in linked_scripts)
     if not errors:
+        demos_dir = root / "demos"
+        for demo_name in ("case1-truncated-tool.html", "case2-ghost-thinking.html", "case3-short-gen.html"):
+            demo_path = demos_dir / demo_name
+            if not demo_path.is_file():
+                errors.append(f"demos/{demo_name} is missing")
+                continue
+            raw_bytes = demo_path.read_bytes()
+            if not (0 < len(raw_bytes) <= 81920):
+                errors.append(f"demos/{demo_name}: size {len(raw_bytes)} exceeds 80 KiB budget")
+            demo_text = raw_bytes.decode("utf-8")
+            for kind, pattern in SENSITIVE.items():
+                match = pattern.search(demo_text)
+                if match:
+                    line = demo_text.count("\n", 0, match.start()) + 1
+                    errors.append(f"demos/{demo_name}:{line}: {kind}")
         check_javascript(scripts, errors)
         check_stream_inspector(root, errors)
         check_page_interactions(root, errors)

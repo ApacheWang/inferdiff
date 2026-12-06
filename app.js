@@ -695,7 +695,6 @@
 
   const doctor = 'uvx inferdiff doctor http://127.0.0.1:8080/v1';
   const audit = 'uvx inferdiff audit target.trace.jsonl --only';
-  const roadmapUrl = 'https://github.com/ApacheWang/inferdiff/blob/v0.1.1/README.md#L144';
   const probes = [
     {
       id: "C1", level: 'P0', profile: 'full', replay: true,
@@ -738,14 +737,14 @@
       detail: ['Uses a fixed seed and varied prefixes to look for backend fingerprints or token counts that suggest heterogeneous routing.', '使用固定种子与变化的前缀，排查后端指纹或 token 计数差异所反映的异构路由。'],
     },
     {
-      id: "C9", level: 'P0', kind: 'preview', replay: true,
+      id: "C9", level: 'P0', command: 'uvx inferdiff doctor https://api.anthropic.com/v1 --protocol anthropic', scope: 'provider', replay: true,
       title: ['Anthropic tool truncation', 'Anthropic 工具参数截断'],
-      detail: ['The /v1/messages replay compares a relay claiming tool_use with partial tool JSON to an honest max_tokens stop.', '/v1/messages 回放对比两种结束方式：工具 JSON 尚未完整却报告 tool_use，以及如实报告 max_tokens。'],
+      detail: ['Checks /v1/messages lifecycle, honest max_tokens stops, and output token accounting across text, thinking, and tool deltas.', '检查 /v1/messages 事件顺序、如实报告 max_tokens 以及正文、思考与工具增量的输出 token 统计。'],
     },
     {
-      id: "C10", level: 'P0', kind: 'preview', replay: true,
+      id: "C10", level: 'P0', command: 'uvx inferdiff doctor https://generativelanguage.googleapis.com --protocol gemini', scope: 'provider', replay: true,
       title: ['Gemini SSE truncation', 'Gemini SSE 截断'],
-      detail: ['Checks that a capped Gemini stream reports MAX_TOKENS. Also checks token accounting and UTF-8 in visible text and thinking frames.', '检查 Gemini 流达到 token 上限时是否报告 MAX_TOKENS，并校验 token 用量以及正文和思考帧的 UTF-8 完整性。'],
+      detail: ['Checks that a capped Gemini stream reports MAX_TOKENS, token accounting, and UTF-8 integrity in visible text and thinking frames.', '检查 Gemini 流达到 token 上限时是否报告 MAX_TOKENS，并校验 token 用量以及正文和思考帧的 UTF-8 完整性。'],
     },
     {
       id: "D1", level: 'P0',
@@ -773,19 +772,19 @@
       detail: ['Checks a latency drop of more than 50% for evidence of warmed caches, sharply reduced output, or bursty delivery.', '当延迟降幅超过 50% 时，检查是否伴随缓存预热、输出骤减或集中突发发送。'],
     },
     {
-      id: "D6", kind: 'roadmap',
-      title: ['KV and storage telemetry', 'KV 与存储遥测'],
-      detail: ['The v0.2 roadmap lists LMCache, Mooncake and Linux process I/O probes for D6–D8. Individual detector conditions are pending publication.', 'v0.2 路线图为 D6–D8 列出了 LMCache、Mooncake 和 Linux 进程 I/O 探针。各规则的判定条件有待公布。'],
+      id: "D6", level: 'P1', command: 'uvx inferdiff record --url http://127.0.0.1:8080/v1/chat/completions -d req.json --probe-pid $PID -o trace.jsonl', scope: 'storage',
+      title: ['Page-cache warm-read guard', '页缓存预热失真检测'],
+      detail: ['Samples Linux /proc/<pid>/io alongside LMCache and Mooncake counters to flag page-cache-warmed reads distorting cold-start storage benchmarks.', '采样 Linux /proc/<pid>/io 与 LMCache/Mooncake 指标，识别扭曲冷启动存储压测的页缓存预热读取。'],
     },
     {
-      id: "D7", kind: 'roadmap',
-      title: ['KV and storage telemetry', 'KV 与存储遥测'],
-      detail: ['The planned D6–D8 checks share a backend snapshot protocol that takes measurements before dispatch, at the first effective payload and at EOF.', '规划中的 D6–D8 共用后端快照协议，在请求发出前、首个有效载荷到达时以及流结束时采样。'],
+      id: "D7", level: 'P1', command: 'uvx inferdiff record --url http://127.0.0.1:8080/v1/chat/completions -d req.json --probe-lmcache http://127.0.0.1:9000/metrics -o trace.jsonl', scope: 'storage',
+      title: ['KV lookup hit dropped before delivery', 'KV 查找命中后未交付'],
+      detail: ['Correlates LMCache MP and Mooncake Store telemetry with wire timing to catch KV hits that failed or were dropped before reaching the stream.', '将 LMCache MP 与 Mooncake Store 遥测与线协议时序关联，捕获命中却在交付前丢失的 KV 数据。'],
     },
     {
-      id: "D8", kind: 'roadmap',
-      title: ['KV and storage telemetry', 'KV 与存储遥测'],
-      detail: ['The D6–D8 roadmap connects inference timing with backend storage and I/O counters. Per-rule failure criteria are pending publication.', 'D6–D8 路线图将推理时序与后端存储和 I/O 计数关联分析。各规则的故障判定标准有待公布。'],
+      id: "D8", level: 'P1', command: 'uvx inferdiff diff before.trace.jsonl after.trace.jsonl --fail-on p1', scope: 'diff',
+      title: ['Fragmented reads & storage-backed TTFT regression', '碎片化读取与存储侧 TTFT 退化'],
+      detail: ['Flags fragmented physical I/O or a TTFT regression corroborated by backend KV/storage counters across recorded traces.', '基于轨迹内嵌的后端 KV 与存储计数，标记碎片化物理读或由存储引起的 TTFT 退化。'],
     },
   ];
 
@@ -802,10 +801,10 @@
         'anthropic-gemini': 'Anthropic & Gemini C9–C10', 'proxy-storage': 'Live Proxy & Storage D1–D8',
       },
       families: { C: 'Canary', D: 'Deep' }, filterLabel: 'Filter probes',
-      copy: 'Copy', copyLabel: 'Copy command for', replay: 'View replay', roadmap: 'View roadmap',
-      preview: 'v0.2 Preview', planned: 'v0.2 Roadmap', previewScope: 'Simulated replay · v0.1.1 runs C1–C8',
+      copy: 'Copy', copyLabel: 'Copy command for', replay: 'View replay',
       profile: 'Runs all probes in the selected profile.', audit: 'Needs a recorded target trace.',
-      diff: 'Needs baseline and target traces.',
+      diff: 'Needs baseline and target traces.', provider: 'Shipped in v0.2.0 · requires provider model & API key.',
+      storage: 'Shipped in v0.2.0 · embeds telemetry into trace.jsonl for offline D6–D8.',
     },
     zh: {
       filters: {
@@ -813,10 +812,10 @@
         'anthropic-gemini': 'Anthropic 与 Gemini C9–C10', 'proxy-storage': '实时代理与存储 D1–D8',
       },
       families: { C: '金丝雀探针', D: '深度检测' }, filterLabel: '筛选探针',
-      copy: '复制', copyLabel: '复制命令', replay: '查看回放', roadmap: '查看路线图',
-      preview: 'v0.2 预览', planned: 'v0.2 路线图', previewScope: '模拟回放 · v0.1.1 运行 C1–C8',
+      copy: '复制', copyLabel: '复制命令', replay: '查看回放',
       profile: '运行所选配置的整套探针。', audit: '需要已录制的目标 trace。',
-      diff: '需要基线和目标 trace。',
+      diff: '需要基线和目标 trace。', provider: 'v0.2.0 已发布 · 需指定对应服务商模型与密钥。',
+      storage: 'v0.2.0 已发布 · 遥测写入 trace.jsonl 供离线运行 D6–D8。',
     },
   };
 
@@ -831,6 +830,7 @@
   }
 
   function cliExample(probe, t) {
+    if (probe.command) return [probe.command, t[probe.scope] || t.profile];
     if (probe.profile) return [`${doctor} --profile ${probe.profile}`, t.profile];
     if (probe.kind === 'diff') return ['uvx inferdiff diff baseline.trace.jsonl target.trace.jsonl', t.diff];
     return [`${audit} ${probe.id}`, t.audit];
@@ -844,9 +844,6 @@
 
     const meta = element('div', 'probe-meta');
     meta.append(element('span', 'probe-id', probe.id), element('span', 'probe-family', t.families[probe.id[0]]));
-    if (probe.kind === 'preview' || probe.kind === 'roadmap') {
-      meta.append(element('span', 'probe-stage', probe.kind === 'roadmap' ? t.planned : t.preview));
-    }
     if (probe.level) {
       const severity = element('span', 'probe-severity', probe.level);
       severity.dataset.level = probe.level.includes('P0') ? 'p0' : probe.level.toLowerCase();
@@ -855,29 +852,20 @@
     item.append(meta, element('h3', null, probe.title[lang]), element('p', null, probe.detail[lang]));
 
     const actions = element('div', 'probe-actions');
-    if (probe.kind === 'preview') {
-      actions.append(element('p', 'probe-scope', t.previewScope));
-    } else if (probe.kind !== 'roadmap') {
-      const [text, scope] = cliExample(probe, t);
-      const command = element('div', 'probe-command');
-      const copy = element('button', 'copy-button', t.copy);
-      copy.type = 'button';
-      copy.setAttribute('aria-label', `${t.copyLabel} ${probe.id}`);
-      copy.addEventListener('click', () => window.copyCommand(text, copy));
-      command.append(element('code', null, text), copy);
-      actions.append(command, element('p', 'probe-scope', scope));
-    }
+    const [text, scope] = cliExample(probe, t);
+    const command = element('div', 'probe-command');
+    const copy = element('button', 'copy-button', t.copy);
+    copy.type = 'button';
+    copy.setAttribute('aria-label', `${t.copyLabel} ${probe.id}`);
+    copy.addEventListener('click', () => window.copyCommand(text, copy));
+    command.append(element('code', null, text), copy);
+    actions.append(command, element('p', 'probe-scope', scope));
 
-    if (probe.replay || probe.kind === 'roadmap') {
-      const link = element('a', 'probe-replay', probe.replay ? t.replay : t.roadmap);
-      link.href = probe.replay ? '#replay' : roadmapUrl;
-      if (probe.replay) {
-        link.dataset.replayLink = probe.id;
-        link.setAttribute('aria-label', `${t.replay} ${probe.id}`);
-      } else {
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-      }
+    if (probe.replay) {
+      const link = element('a', 'probe-replay', t.replay);
+      link.href = '#replay';
+      link.dataset.replayLink = probe.id;
+      link.setAttribute('aria-label', `${t.replay} ${probe.id}`);
       actions.append(link);
     }
     item.append(actions);
@@ -956,6 +944,12 @@
     checksRan: '已运行检查',
     elapsed: '耗时',
     skips: '跳过',
+    demoWaterfallsLabel: 'CLI 导出的离线 HTML 瀑布图',
+    demoWaterfallsTitle: '真实 CLI 导出的 <80 KiB 单文件 HTML 帧瀑布图',
+    demoWaterfallsSub: '由 inferdiff diff --html 直接生成的断网可用 HTML5 + SVG 报告',
+    demoCase1: '案例 1：llama.cpp #30773 工具参数截断',
+    demoCase2: '案例 2：Ollama #17274 思维链耗尽正文为空',
+    demoCase3: '案例 3：SGLang #53119 8/8000 定长早退',
     streamTitle: '粘贴日志离线诊断',
     streamIntro: '粘贴 SSE 或打开追踪文件，检查端点实际发送的内容。',
     streamPrivacy: '纯本地解析，绝不上传',

@@ -60,8 +60,8 @@
             <h1 id="hero-heading"><span data-i18n="heroLineOne">See where your</span><span class="hero-accent" data-i18n="heroLineTwo">LLM stream breaks.</span></h1>
             <p class="hero-description" data-i18n="heroDescription">Find truncated tool calls, buffered SSE, and other protocol failures hiding behind HTTP 200. Inspect the exact frame where the stream went wrong.</p>
             <div class="badges" aria-label="Project details" data-i18n-aria="projectDetails">
-              <a class="badge" href="https://github.com/ApacheWang/inferdiff/stargazers" target="_blank" rel="noopener noreferrer"><svg class="icon badge-star" aria-hidden="true"><use href="#icon-star"/></svg><span data-i18n="stars">GitHub Stars</span><span class="badge-value" id="github-stars">1</span></a>
-              <span class="badge"><svg class="icon badge-pypi" aria-hidden="true"><use href="#icon-package"/></svg><span>PyPI</span><span class="badge-value">0.1.1</span></span>
+              <a class="badge" href="https://github.com/ApacheWang/inferdiff/stargazers" target="_blank" rel="noopener noreferrer"><svg class="icon badge-star" aria-hidden="true"><use href="#icon-star"/></svg><span data-i18n="stars">GitHub Stars</span><span class="badge-value" id="github-stars">2</span></a>
+              <a class="badge" href="https://pypi.org/project/inferdiff/" target="_blank" rel="noopener noreferrer"><svg class="icon badge-pypi" aria-hidden="true"><use href="#icon-package"/></svg><span>PyPI</span><span class="badge-value">0.2.0</span></a>
               <span class="badge"><svg class="icon badge-deps" aria-hidden="true"><use href="#icon-bolt"/></svg><span data-i18n="zeroDeps">Zero-Deps</span></span>
             </div>
           </div>
@@ -109,7 +109,7 @@
               <button type="button" class="quickstart-tab" role="tab" id="quick-tab-pipe" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="pipe" data-command="curl -sN https://api.example/v1/chat/completions ... | inferdiff audit -" data-i18n="quickPipe">Unix Pipe</button>
               <button type="button" class="quickstart-tab" role="tab" id="quick-tab-node" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="node" data-command="npx inferdiff-js proxy --upstream https://api.example/v1" data-i18n="quickNode">Node / TS</button>
               <button type="button" class="quickstart-tab" role="tab" id="quick-tab-pytest" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="pytest" data-command="from inferdiff.testing import assert_sse_honest, assert_endpoint_honest" data-i18n="quickPytest">pytest SDK</button>
-              <button type="button" class="quickstart-tab" role="tab" id="quick-tab-actions" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="actions" data-command="uses: ApacheWang/inferdiff@v0" data-i18n="quickActions">GitHub Actions</button>
+              <button type="button" class="quickstart-tab" role="tab" id="quick-tab-actions" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="actions" data-command="uses: ApacheWang/inferdiff@v0.2.0" data-i18n="quickActions">GitHub Actions</button>
               <button type="button" class="quickstart-tab" role="tab" id="quick-tab-chaos" aria-selected="false" aria-controls="quick-panel" tabindex="-1" data-quickstart="chaos" data-command="inferdiff-chaos --scenario c1-responses-lie" data-i18n="quickChaos">Local Chaos</button>
             </div>
           </div>
@@ -138,6 +138,17 @@
           <div><dt data-i18n="elapsed">Elapsed</dt><dd>19.86 s</dd></div>
           <div><dt data-i18n="skips">Skips</dt><dd>0</dd></div>
         </dl>
+      </div>
+      <div class="demo-waterfalls" aria-label="CLI-generated offline HTML waterfalls" data-i18n-aria="demoWaterfallsLabel">
+        <div class="demo-waterfalls-head">
+          <strong data-i18n="demoWaterfallsTitle">Real CLI-generated &lt;80 KiB HTML waterfalls</strong>
+          <span data-i18n="demoWaterfallsSub">Standalone airgap-safe HTML5 + SVG reports exported by inferdiff diff --html</span>
+        </div>
+        <div class="demo-waterfalls-links">
+          <a class="demo-waterfall-link" href="demos/case1-truncated-tool.html" target="_blank" rel="noopener noreferrer"><span class="demo-tag demo-p0">D1 · P0</span><span data-i18n="demoCase1">Case 1: llama.cpp #30773 truncated tool JSON</span></a>
+          <a class="demo-waterfall-link" href="demos/case2-ghost-thinking.html" target="_blank" rel="noopener noreferrer"><span class="demo-tag demo-p0">D2 · P0</span><span data-i18n="demoCase2">Case 2: Ollama #17274 ghost thinking starvation</span></a>
+          <a class="demo-waterfall-link" href="demos/case3-short-gen.html" target="_blank" rel="noopener noreferrer"><span class="demo-tag demo-p1">D3 · P1</span><span data-i18n="demoCase3">Case 3: SGLang #53119 8/8000 short gen</span></a>
+        </div>
       </div>
     </section>
 

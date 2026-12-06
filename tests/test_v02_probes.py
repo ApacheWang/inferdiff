@@ -198,15 +198,25 @@ class TestProbes(unittest.TestCase):
                     with self.subTest(hook=hook, composite=composite):
                         source = Probe()
                         seen = []
-                        def fail():
-                            if hook == "sample_ttft":
-                                seen.append("hello" in path.read_text(encoding="utf-8"))
-                            raise RuntimeError("private failure")
+                        done = threading.Event()
+
+                        def fail(hook=hook, seen=seen, done=done):
+                            try:
+                                if hook == "sample_ttft":
+                                    seen.append("hello" in path.read_text(encoding="utf-8"))
+                                raise RuntimeError("private failure")
+                            finally:
+                                done.set()
+
                         probe = (CompositeBackendProbe(mooncake=MooncakeStoreProbe(client_url=url), proc_io=source)
                                  if composite else source)
-                        with patch.object(source, hook, side_effect=fail) as mocked:
+                        with (
+                            patch("inferdiff.recorder.TTFT_HOOK_BUDGET", 1.0),
+                            patch.object(source, hook, side_effect=fail) as mocked,
+                        ):
                             doc = record_stream(url=url + "/v1/chat/completions", request_body={"model": "m"},
                                                 probe=probe, out_path=path)
+                            done.wait(timeout=2.0)
                             mocked.assert_called_once()
                         self.assertTrue(doc.summary.eof_clean)
                         self.assertEqual(len(doc.frames), 3)

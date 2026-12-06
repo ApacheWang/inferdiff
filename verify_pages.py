@@ -187,7 +187,7 @@ const quickstarts = [
   ['pipe', 'Unix Pipe', 'curl -sN https://api.example/v1/chat/completions ... | inferdiff audit -', 'Unix 管道'],
   ['node', 'Node / TS', 'npx inferdiff-js proxy --upstream https://api.example/v1', 'Node / TS 代理'],
   ['pytest', 'pytest SDK', 'from inferdiff.testing import assert_sse_honest, assert_endpoint_honest', 'pytest 测试'],
-  ['actions', 'GitHub Actions', 'uses: ApacheWang/inferdiff@v0.2.0', 'GitHub 工作流'],
+  ['actions', 'GitHub Actions', 'uses: ApacheWang/inferdiff@v0.2.1', 'GitHub 工作流'],
   ['chaos', 'Local Chaos', 'inferdiff-chaos --scenario c1-responses-lie', '本地故障模拟'],
 ];
 const openaiProbes = Array.from({ length: 8 }, (_, index) => 'C' + (index + 1));

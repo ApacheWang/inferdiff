@@ -390,8 +390,11 @@ def _cmd_record(args: argparse.Namespace) -> int:
     probe_config = _probe_config(args)
     agg_rc = EXIT_OK
 
+    protected = [] if args.request in ("-", "@-") else [args.request]
     for idx, body in enumerate(bodies, start=1):
         out_target = Path(args.out) if len(bodies) == 1 else _derive_suite_out_path(args.out, idx)
+        if protected:
+            _assert_distinct_output_path(out_target, protected)
         lbl = args.label or ""
         if len(bodies) > 1:
             lbl = f"{lbl}#{idx}" if lbl else f"req#{idx}"
@@ -434,12 +437,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         raise ValueError("Invalid metadata in the recorded trace.") from None
     try:
         if args.html:
-            keys = {(finding.detector_id, finding.severity, finding.frame_seq) for finding in recorded}
+            keys = {(finding.detector_id, finding.severity, finding.frame_seq, finding.message) for finding in recorded}
             for finding in report["findings"]:
                 rule = finding["detector_id"]
-                if (rule, finding["severity"], finding["frame_seq"]) not in keys:
-                    recorded.append(Finding(rule, DETECTOR_NAMES.get(rule, rule), finding["severity"],
-                                            finding["message"], finding["frame_seq"]))
+                msg = finding["message"]
+                if (rule, finding["severity"], finding["frame_seq"], msg) not in keys:
+                    if rule == "D2" and msg == "The stream contains U+FFFD or invalid Unicode.":
+                        code = "INVALID_UTF8_CORRUPTION"
+                    elif rule == "D3" and msg == "Multiple tool calls used the same tool index.":
+                        code = "TOOL_INDEX_COLLISION"
+                    else:
+                        code = DETECTOR_NAMES.get(rule, rule)
+                    recorded.append(Finding(rule, code, finding["severity"], msg, finding["frame_seq"]))
+            recorded.sort(key=lambda f: (f.severity, f.detector_id, f.frame_seq if f.frame_seq is not None else -1))
             _write_text_file(args.html, render_audit_html(doc, recorded))
         if args.out_sarif or args.out_junit:
             _write_ci_reports(args, stream_audit_cases(report, recorded=doc is not None, only=only), ())
@@ -478,6 +488,8 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.ttft_regress_pct) or args.ttft_regress_pct < 0:
+        raise ValueError("--ttft-regress-pct must be a non-negative finite number.")
     _validate_output_paths((args.html, args.out_sarif, args.out_junit), [args.before_trace, args.after_trace])
     before = load_trace(args.before_trace)
     after = load_trace(args.after_trace)
@@ -503,7 +515,7 @@ def _write_diff_outputs(
     if args.json:
         sys.stdout.write(_render_json(report.to_dict(include_wire=False), secrets))
     else:
-        sys.stdout.write(render_diff_terminal(report, no_color=args.no_color))
+        sys.stdout.write(render_diff_terminal(report, no_color=args.no_color, known_secrets=secrets))
         if args.html:
             sys.stdout.write(f"Saved HTML waterfall report: {args.html}\n")
     return report.exit_code
@@ -597,6 +609,8 @@ def _cmd_compare_replay(args: argparse.Namespace) -> int:
     if not (args.before_url and args.after_url and args.request):
         raise ValueError("Request replay compare requires --before-url, --after-url and --request.")
     shared_headers = _parse_headers(args.header)
+    if not math.isfinite(args.ttft_regress_pct) or args.ttft_regress_pct < 0:
+        raise ValueError("--ttft-regress-pct must be a non-negative finite number.")
     before_headers = validate_and_merge_headers(shared_headers, _parse_headers(args.before_header))
     after_headers = validate_and_merge_headers(shared_headers, _parse_headers(args.after_header))
 

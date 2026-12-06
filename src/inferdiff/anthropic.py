@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from .dialects.anthropic_messages import DELTA_FIELDS, TOOL_TYPES
 from .recorder import SSEFramer, record_stream, validate_and_merge_headers
+from .redact import is_protocol_enum
 from .schema import TraceDocument, TraceFrame, has_lone_surrogate, is_strict_int, strict_json_loads
 
 ANTHROPIC_VERSION = "2023-06-01"
@@ -193,6 +194,8 @@ def inspect_anthropic_stream(doc: TraceDocument, *, max_tokens: int) -> Anthropi
             else:
                 reason = delta.get("stop_reason")
                 if isinstance(reason, str) and reason:
+                    if not is_protocol_enum("anthropic-messages", "finish_reason", reason):
+                        violations.append(f"message_delta.delta.stop_reason has unsupported value {reason!r}")
                     if stop_reason is not None and reason != stop_reason:
                         violations.append("message_delta changed the final stop_reason")
                     stop_reason = reason

@@ -58,7 +58,7 @@ class LinuxProcIoProbe:
         try:
             stat = (self._proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            comm = (self._proc_dir / "comm").read_text(encoding="utf-8", errors="replace").rstrip("\n")
+            comm = (self._proc_dir / "comm").read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
             if not comm:
                 raise ValueError("Missing process identity")
             return ("comm", comm), comm

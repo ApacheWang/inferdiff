@@ -174,13 +174,19 @@ def _build_tool_arg_offset_map(doc: TraceDocument, tc: Dict[str, Any], k: int) -
     tool_item_id = tc.get("item_id")
 
     def _matches(td: Dict[str, Any]) -> bool:
-        if tool_item_id and td.get("item_id") == tool_item_id:
+        td_item_id = td.get("item_id")
+        td_id = td.get("id")
+        if tool_item_id and td_item_id:
+            return td_item_id == tool_item_id
+        if tool_id and td_id:
+            return td_id == tool_id
+        if tool_item_id and td_item_id == tool_item_id:
             return True
-        if tool_id and td.get("id") == tool_id:
+        if tool_id and td_id == tool_id:
             return True
         if td.get("index") == tool_idx:
             return True
-        if td.get("index") is None and tool_idx == 0 and not td.get("item_id") and not td.get("id"):
+        if td.get("index") is None and tool_idx == 0 and not td_item_id and not td_id:
             return True
         return False
 
@@ -343,11 +349,11 @@ def _terminal_drifted(before: TraceDocument, after: TraceDocument) -> bool:
         fr, st = sig
         if st == "failed" or fr == "error":
             return "failed"
-        if fr in ("length", "max_output_tokens") or st == "incomplete":
+        if fr in ("length", "max_output_tokens", "max_tokens", "MAX_TOKENS") or st == "incomplete":
             return "incomplete"
-        if fr == "tool_calls" or (st == "completed" and has_tools):
+        if fr in ("tool_calls", "tool_use", "function_call") or (st == "completed" and has_tools):
             return "completed_tools"
-        if fr == "stop" or (st == "completed" and not has_tools):
+        if fr in ("stop", "end_turn", "STOP") or (st == "completed" and not has_tools):
             return "completed"
         return f"{fr}/{st}"
 
@@ -462,8 +468,10 @@ def _find_first_divergence(before: TraceDocument, after: TraceDocument) -> Tuple
             a_args, a_aspans = _build_tool_arg_offset_map(after, at, k)
             a_idx = _first_char_diff(b_args, a_args)
             if a_idx is not None:
-                b_seq = _lookup_frame_for_offset(b_aspans, a_idx, bt.get("last_seq") or b_term_seq)
-                a_seq = _lookup_frame_for_offset(a_aspans, a_idx, at.get("last_seq") or a_term_seq)
+                b_last = bt.get("last_seq")
+                a_last = at.get("last_seq")
+                b_seq = _lookup_frame_for_offset(b_aspans, a_idx, b_last if is_strict_int(b_last) else b_term_seq)
+                a_seq = _lookup_frame_for_offset(a_aspans, a_idx, a_last if is_strict_int(a_last) else a_term_seq)
                 _add_candidate(
                     3,
                     _make_div(

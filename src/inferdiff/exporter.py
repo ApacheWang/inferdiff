@@ -383,12 +383,16 @@ def render_audit_terminal(doc: TraceDocument, findings: List[Finding], *, no_col
     return "\n".join(lines) + "\n"
 
 
-def render_diff_terminal(report: DiffReport, *, no_color: bool = False) -> str:
+def render_diff_terminal(
+    report: DiffReport, *, no_color: bool = False, known_secrets: Sequence[str] = (),
+) -> str:
     use_color = _supports_color(no_color)
     st = report.summary_table
+    clean_before = _strip_controls_and_newlines(scrub_report_text(report.before_label, known_secrets))
+    clean_after = _strip_controls_and_newlines(scrub_report_text(report.after_label, known_secrets))
     lines = [
         _c(
-            f"inferdiff v{__version__} diff :: {_strip_controls_and_newlines(report.before_label)} -> {_strip_controls_and_newlines(report.after_label)}",
+            f"inferdiff v{__version__} diff :: {clean_before} -> {clean_after}",
             "1",
             use_color,
         ),
@@ -399,14 +403,14 @@ def render_diff_terminal(report: DiffReport, *, no_color: bool = False) -> str:
     ]
     if report.first_divergence:
         d = report.first_divergence
-        lines.append(_c(f"  First Divergence [{d.category}]: {_strip_controls_and_newlines(d.detail)}", "33", use_color))
-        lines.append(_c(f"    - before #{d.before_seq} (+{d.before_t_rel_ms} ms): {_one_line_wire(d.before_raw_wire)}", "36", use_color))
-        lines.append(_c(f"    + after  #{d.after_seq} (+{d.after_t_rel_ms} ms): {_one_line_wire(d.after_raw_wire)}", "31", use_color))
+        lines.append(_c(f"  First Divergence [{d.category}]: {_strip_controls_and_newlines(scrub_report_text(d.detail, known_secrets))}", "33", use_color))
+        lines.append(_c(f"    - before #{d.before_seq} (+{d.before_t_rel_ms} ms): {_one_line_wire(d.before_raw_wire, known_secrets=known_secrets)}", "36", use_color))
+        lines.append(_c(f"    + after  #{d.after_seq} (+{d.after_t_rel_ms} ms): {_one_line_wire(d.after_raw_wire, known_secrets=known_secrets)}", "31", use_color))
 
     all_findings = report.after_findings + report.pair_findings
     for f in all_findings:
         col = "31" if f.severity == "P0" else "33"
-        lines.append(_c(f"  [{f.severity}] {f.detector_id} {f.code}: {_strip_controls_and_newlines(f.message)}", col, use_color))
+        lines.append(_c(f"  [{f.severity}] {f.detector_id} {f.code}: {_strip_controls_and_newlines(scrub_report_text(f.message, known_secrets))}", col, use_color))
     if report.ttft_regressed:
         lines.append(_c(f"  [P1] TTFT_REGRESSION: ttft_effective increased by +{report.ttft_delta_pct}%", "33", use_color))
 
@@ -440,7 +444,10 @@ def _enforce_line_budget(lines: List[str], max_lines: int = MAX_ISSUE_LINES) -> 
     # Ensure any open triple-backtick fence in body is closed cleanly within the budget
     fence_count = sum(1 for ln in body if ln.lstrip().startswith("```"))
     if fence_count % 2 == 1:
-        body = body[: max_lines - 2] + ["```"]
+        if body and body[-1].lstrip().startswith("```"):
+            body = body[:-1]
+        else:
+            body = body[: max_lines - 2] + ["```"]
     final = body + [footer]
     assert len(final) <= max_lines
     return "\n".join(final) + "\n"
@@ -560,16 +567,21 @@ def render_ci_summary(
     *,
     diff_report: Optional[DiffReport] = None,
     audit_findings: Optional[List[Finding]] = None,
+    known_secrets: Sequence[str] = (),
 ) -> str:
+    secrets = [*known_secrets, *trace_report_secrets(before), *(trace_report_secrets(after) if after is not None else ())]
     if after is not None and diff_report is not None:
         all_f = diff_report.after_findings + diff_report.pair_findings
         status = "PASS" if diff_report.exit_code == 0 else "FAIL"
         codes = ",".join(f"{f.detector_id}:{f.code}" for f in all_f) or "none"
+        b_lbl = _strip_controls_and_newlines(scrub_report_text(diff_report.before_label, secrets))
+        a_lbl = _strip_controls_and_newlines(scrub_report_text(diff_report.after_label, secrets))
         return (
-            f"inferdiff ci-summary: {status} | {_strip_controls_and_newlines(diff_report.before_label)} -> {_strip_controls_and_newlines(diff_report.after_label)} | "
+            f"inferdiff ci-summary: {status} | {b_lbl} -> {a_lbl} | "
             f"semantic_equal={diff_report.semantic_equal} | findings={codes} | exit={diff_report.exit_code}\n"
         )
     findings = audit_findings or []
     status = "PASS" if not findings else "FAIL"
     codes = ",".join(f"{f.detector_id}:{f.code}" for f in findings) or "none"
-    return f"inferdiff ci-summary: {status} | {_strip_controls_and_newlines(before.header.label or before.header.dialect)} | findings={codes}\n"
+    lbl = _strip_controls_and_newlines(scrub_report_text(before.header.label or before.header.dialect, secrets))
+    return f"inferdiff ci-summary: {status} | {lbl} | findings={codes}\n"

@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 from urllib.parse import unquote_plus, urlsplit
 
 from ._probe_data import PROBE_URL_FIELDS, probe_url
-from ._urls import RecorderError, gemini_request_url, validate_url
+from ._urls import RecorderError, gemini_request_url, validate_socket_timeout, validate_url
 from .dialects import detect_dialect, normalize_payload
 from .probes import (
     BackendProbe, CompositeBackendProbe, LinuxProcIoProbe, LmcacheMpProbe, MooncakeStoreProbe, NullProbe,
@@ -140,14 +140,20 @@ class WireChunk:
 
 
 def _scrub_wire_chunk(
-    wc: WireChunk, dialect: str, known_secrets: Sequence[str], *, scrub_text: Callable[[str], str] | None = None,
+    wc: WireChunk,
+    dialect: str,
+    known_secrets: Sequence[str],
+    *,
+    scrub_text: Callable[[str], str] | None = None,
+    ndjson: bool | None = None,
 ) -> WireChunk:
     payload = scrub_protocol_payload(wc.payload_text, dialect, known_secrets, scrub_text=scrub_text)
 
     def clean(text: str) -> str:
         return scrub_text(text) if scrub_text else scrub_known_secrets(text, known_secrets, min_length=1)
 
-    if dialect == "ollama-ndjson":
+    is_ndjson = (dialect == "ollama-ndjson") if ndjson is None else ndjson
+    if is_ndjson:
         wire = payload + wc.raw_wire[len(wc.payload_text):] if wc.payload_text else clean(wc.raw_wire)
         return dataclasses.replace(wc, raw_wire=wire, payload_text=payload)
 
@@ -832,6 +838,10 @@ def record_stream(
     parsed = validate_url(url)
     if not (isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0):
         raise RecorderError("Timeout must be a positive finite number.")
+    try:
+        validate_socket_timeout(timeout)
+    except ValueError as exc:
+        raise RecorderError(str(exc)) from None
 
     if not isinstance(request_body, dict):
         raise RecorderError("Request body must be a JSON object.")
@@ -922,60 +932,9 @@ def record_stream(
         raise RecorderError(
             f"HTTP connection/request failed for {endpoint} ({type(exc).__name__})"
         ) from None
-
-    status_code = resp.status
-    content_type = resp.getheader("Content-Type") or ""
-    resolved_dialect = detect_dialect(parsed.path, content_type) if dialect == "auto" else dialect
-    t_headers_ms = round((t_headers_ns - t0_ns) / 1_000_000.0, 3)
-
-    # Streaming capture strictly requires HTTP 200; never expose raw query or response body in errors
-    if status_code != 200:
-        try:
-            resp.close()
-        finally:
-            conn.close()
-        raise RecorderHTTPError(status_code, url, outgoing_secrets)
-
-    redacted_req_headers = redact_headers(send_headers)
-    safe_stored_url = sanitize_url_for_export(url)
-    header = TraceHeader(
-        trace_id=trace_id,
-        label=label,
-        recorded_at_utc=recorded_at,
-        dialect=resolved_dialect,
-        request={
-            "method": "POST",
-            "url": safe_stored_url,
-            "headers_redacted": redacted_req_headers,
-            "body_sha256": body_sha256(body),
-            "body": body,
-            "effective_params": extract_effective_params(body, resolved_dialect),
-        },
-        response_meta={
-            "status_code": status_code,
-            "content_type": content_type,
-            "t_headers_ms": t_headers_ms,
-        },
-        backend_probe=probe_topology,
-    )
-    if outgoing_secrets or is_gemini:
-        header.label = scrub_known_secrets(header.label, outgoing_secrets, min_length=1)
-        header.request = {key: scrub_report_data(value, outgoing_secrets) for key, value in header.request.items()}
-        media_type, separator, parameters = content_type.partition(";")
-        if media_type.strip().lower() in {"text/event-stream", "application/x-ndjson"}:
-            header.response_meta["content_type"] = media_type + separator + scrub_report_text(parameters, outgoing_secrets)
-        else:
-            header.response_meta["content_type"] = scrub_report_text(content_type, outgoing_secrets)
-        header.backend_probe = scrub_report_data(header.backend_probe, outgoing_secrets)
-
-    media_type = content_type.partition(";")[0].strip().lower()
-    ndjson = resolved_dialect == "ollama-ndjson" or (
-        resolved_dialect == "sglang-native" and media_type in {"application/x-ndjson", "application/ndjson"}
-    )
-    framer = NDJSONFramer() if ndjson else SSEFramer()
-
-    expected_len: Optional[int] = None
-    cl_valid = True
+    except BaseException:
+        conn.close()
+        raise
 
     fh = None
     frames: List[TraceFrame] = []
@@ -994,67 +953,117 @@ def record_stream(
     summary = None
     interrupted_exc: Optional[BaseException] = None
 
-    def _emit_chunk(wc: WireChunk) -> None:
-        nonlocal prev_rel_ms, sglang_prev, probe_ttft_sampled, ttft_task, ttft_deadline, capture_limited, written_bytes
-        # Keep protocol control values intact for offline as well as live detection.
-        if outgoing_secrets or is_gemini:
-            wc = _scrub_wire_chunk(wc, resolved_dialect, outgoing_secrets)
-        tf, sglang_prev = build_frame_from_chunk(
-            wc,
-            seq=len(frames),
-            dialect=resolved_dialect,
-            prev_rel_ms=prev_rel_ms,
-            t0_ns=t0_ns,
-            sglang_prev_text=sglang_prev,
-        )
-        prev_rel_ms = tf.t_rel_ms
-        if outgoing_secrets or is_gemini:
-            if tf.parse_error:
-                code, separator, detail = tf.parse_error.partition(": ")
-                tf.parse_error = code + separator + scrub_report_text(detail, outgoing_secrets)
-            # Normalized values may decode escaping beyond the wire value's encoding.
-            tf.norm = _scrub_normalized_data(tf.norm, resolved_dialect, outgoing_secrets)
-        if fh is not None:
-            line = canonical_json_line(tf.to_dict()) + "\n"
-            if len(line) > MAX_TRACE_LINE_BYTES or written_bytes + len(line) > MAX_TRACE_BYTES - summary_budget:
-                capture_limited = True
-                return
-            fh.write(line)
-            fh.flush()
-            written_bytes += len(line)
-            frame_offsets.append(written_bytes)
-        frames.append(tf)
-        if probe is not None and probe_pre_ok and not probe_ttft_sampled and frame_has_effective_payload(tf.norm):
-            probe_ttft_sampled = True
-            try:
-                hook = probe.sample_ttft
-                if getattr(hook, "__func__", None) in _NONBLOCKING_TTFT_HOOKS:
-                    hook()
-                else:
-                    ttft_deadline = time.monotonic() + TTFT_HOOK_BUDGET
-                    ttft_task = ProbeTask(lambda: run_ttft_hook(hook), "inferdiff-probe-ttft")
-            except Exception:
-                pass  # The frame has already been captured and flushed.
-
-    def _retain_chunks(chunks: List[WireChunk]) -> None:
-        nonlocal capture_limited
-        for chunk in chunks:
-            if len(frames) >= MAX_CAPTURE_FRAMES:
-                capture_limited = True
-                break
-            _emit_chunk(chunk)
-            if capture_limited:
-                break
-
-    def _capture_body(data: bytes) -> bool:
-        nonlocal bytes_read, capture_limited
-        remaining = MAX_CAPTURE_BYTES - bytes_read
-        bytes_read += len(data)
-        _retain_chunks(framer.feed(data[:remaining], time.monotonic_ns()))
-        capture_limited = capture_limited or len(data) > remaining
-        return not capture_limited
-
     try:
+        status_code = resp.status
+        content_type = resp.getheader("Content-Type") or ""
+        resolved_dialect = detect_dialect(parsed.path, content_type) if dialect == "auto" else dialect
+        t_headers_ms = round((t_headers_ns - t0_ns) / 1_000_000.0, 3)
+
+        # Streaming capture strictly requires HTTP 200; never expose raw query or response body in errors
+        if status_code != 200:
+            raise RecorderHTTPError(status_code, url, outgoing_secrets)
+
+        redacted_req_headers = redact_headers(send_headers)
+        safe_stored_url = sanitize_url_for_export(url)
+        header = TraceHeader(
+            trace_id=trace_id,
+            label=label,
+            recorded_at_utc=recorded_at,
+            dialect=resolved_dialect,
+            request={
+                "method": "POST",
+                "url": safe_stored_url,
+                "headers_redacted": redacted_req_headers,
+                "body_sha256": body_sha256(body),
+                "body": body,
+                "effective_params": extract_effective_params(body, resolved_dialect),
+            },
+            response_meta={
+                "status_code": status_code,
+                "content_type": content_type,
+                "t_headers_ms": t_headers_ms,
+            },
+            backend_probe=probe_topology,
+        )
+        if outgoing_secrets or is_gemini:
+            header.label = scrub_known_secrets(header.label, outgoing_secrets, min_length=1)
+            header.request = {key: scrub_report_data(value, outgoing_secrets) for key, value in header.request.items()}
+            media_type, separator, parameters = content_type.partition(";")
+            if media_type.strip().lower() in {"text/event-stream", "application/x-ndjson"}:
+                header.response_meta["content_type"] = media_type + separator + scrub_report_text(parameters, outgoing_secrets)
+            else:
+                header.response_meta["content_type"] = scrub_report_text(content_type, outgoing_secrets)
+            header.backend_probe = scrub_report_data(header.backend_probe, outgoing_secrets)
+
+        media_type = content_type.partition(";")[0].strip().lower()
+        ndjson = resolved_dialect == "ollama-ndjson" or (
+            resolved_dialect == "sglang-native" and media_type in {"application/x-ndjson", "application/ndjson"}
+        )
+        framer = NDJSONFramer() if ndjson else SSEFramer()
+
+        expected_len: Optional[int] = None
+        cl_valid = True
+
+        def _emit_chunk(wc: WireChunk) -> None:
+            nonlocal prev_rel_ms, sglang_prev, probe_ttft_sampled, ttft_task, ttft_deadline, capture_limited, written_bytes
+            # Keep protocol control values intact for offline as well as live detection.
+            if outgoing_secrets or is_gemini:
+                wc = _scrub_wire_chunk(wc, resolved_dialect, outgoing_secrets, ndjson=ndjson)
+            tf, sglang_prev = build_frame_from_chunk(
+                wc,
+                seq=len(frames),
+                dialect=resolved_dialect,
+                prev_rel_ms=prev_rel_ms,
+                t0_ns=t0_ns,
+                sglang_prev_text=sglang_prev,
+            )
+            prev_rel_ms = tf.t_rel_ms
+            if outgoing_secrets or is_gemini:
+                if tf.parse_error:
+                    code, separator, detail = tf.parse_error.partition(": ")
+                    tf.parse_error = code + separator + scrub_report_text(detail, outgoing_secrets)
+                # Normalized values may decode escaping beyond the wire value's encoding.
+                tf.norm = _scrub_normalized_data(tf.norm, resolved_dialect, outgoing_secrets)
+            if fh is not None:
+                line = canonical_json_line(tf.to_dict()) + "\n"
+                if len(line) > MAX_TRACE_LINE_BYTES or written_bytes + len(line) > MAX_TRACE_BYTES - summary_budget:
+                    capture_limited = True
+                    return
+                fh.write(line)
+                fh.flush()
+                written_bytes += len(line)
+                frame_offsets.append(written_bytes)
+            frames.append(tf)
+            if probe is not None and probe_pre_ok and not probe_ttft_sampled and frame_has_effective_payload(tf.norm):
+                probe_ttft_sampled = True
+                try:
+                    hook = probe.sample_ttft
+                    if getattr(hook, "__func__", None) in _NONBLOCKING_TTFT_HOOKS:
+                        hook()
+                    else:
+                        ttft_deadline = time.monotonic() + TTFT_HOOK_BUDGET
+                        ttft_task = ProbeTask(lambda: run_ttft_hook(hook), "inferdiff-probe-ttft")
+                except Exception:
+                    pass  # The frame has already been captured and flushed.
+
+        def _retain_chunks(chunks: List[WireChunk]) -> None:
+            nonlocal capture_limited
+            for chunk in chunks:
+                if len(frames) >= MAX_CAPTURE_FRAMES:
+                    capture_limited = True
+                    break
+                _emit_chunk(chunk)
+                if capture_limited:
+                    break
+
+        def _capture_body(data: bytes) -> bool:
+            nonlocal bytes_read, capture_limited
+            remaining = MAX_CAPTURE_BYTES - bytes_read
+            bytes_read += len(data)
+            _retain_chunks(framer.feed(data[:remaining], time.monotonic_ns()))
+            capture_limited = capture_limited or len(data) > remaining
+            return not capture_limited
+
         if not resp.chunked:
             expected_len, cl_valid = _parse_content_length_headers(resp)
             socket_eof_clean = cl_valid

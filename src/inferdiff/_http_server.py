@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import os
 import socket
 import threading
 from contextlib import contextmanager, suppress
@@ -10,6 +11,7 @@ from typing import Iterator
 
 
 class ManagedHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
     daemon_threads = False
 
     def __init__(self, *args, **kwargs) -> None:

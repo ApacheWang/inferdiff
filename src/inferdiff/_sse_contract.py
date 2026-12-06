@@ -248,7 +248,10 @@ def _has_expected_usage(dialect: str, payloads: list[dict], frames: list[TraceFr
     if terminal is None:
         return False
     prompt_start = 0 if dialect == "anthropic-messages" else terminal
-    return has_usage("prompt_tokens", prompt_start) and has_usage("completion_tokens", terminal)
+    has_output = has_usage("completion_tokens", terminal) or (
+        dialect == "gemini-sse" and has_usage("reasoning_tokens", terminal)
+    )
+    return has_usage("prompt_tokens", prompt_start) and has_output
 
 
 def inspect_sse(sse_text: str, *, dialect: str, expect_usage: bool) -> tuple[str, list[dict]]:
@@ -256,7 +259,13 @@ def inspect_sse(sse_text: str, *, dialect: str, expect_usage: bool) -> tuple[str
         raise TypeError("SSE input must be text.")
     if len(sse_text) > MAX_CAPTURE_BYTES:
         raise ValueError(f"Capture exceeds the {MAX_CAPTURE_BYTES}-byte limit.")
-    return _inspect_stream(sse_text.encode("utf-8", errors="surrogatepass"), dialect, expect_usage, ndjson=False)
+    resolved = _resolve_dialect(dialect)
+    return _inspect_stream(
+        sse_text.encode("utf-8", errors="surrogatepass"),
+        resolved,
+        expect_usage,
+        ndjson=(resolved == "ollama-ndjson"),
+    )
 
 
 def inspect_capture(raw: bytes, *, dialect: str, expect_usage: bool) -> tuple[str, list[dict]]:

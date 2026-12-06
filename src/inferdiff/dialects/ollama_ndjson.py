@@ -76,7 +76,7 @@ def normalize_frame(payload: Dict[str, Any], sse_event: Optional[str] = None) ->
     if done:
         delta.is_done_sentinel = True
         delta.closed_events.append("ollama.done")
-        delta.terminal_status = "completed"
+        delta.terminal_status = "incomplete" if done_reason == "length" else "completed"
         # Preserve absent done_reason as "unknown" instead of fabricating "stop"
         delta.finish_reason = done_reason if done_reason is not None else "unknown"
         delta.phase = "TERMINAL"

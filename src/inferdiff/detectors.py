@@ -81,7 +81,11 @@ def detect_d1(doc: TraceDocument) -> List[Finding]:
 
     finish_reason = asm.get("finish_reason", "unknown")
     terminal_status = asm.get("terminal_status", "unknown")
-    claims_success = (finish_reason in ("stop", "tool_calls")) or (terminal_status == "completed")
+    success_finish_reasons = ("stop", "tool_calls", "function_call", "end_turn", "tool_use", "stop_sequence", "pause_turn")
+    explicit_truncation = finish_reason in ("length", "max_tokens", "max_output_tokens", "MAX_TOKENS")
+    claims_success = (not explicit_truncation) and (
+        (finish_reason in success_finish_reasons) or (terminal_status == "completed")
+    )
     if not claims_success:
         return []
 
@@ -187,7 +191,13 @@ def detect_d2(doc: TraceDocument) -> List[Finding]:
         return []
 
     has_tokens = is_strict_int(comp_tokens) and comp_tokens >= 1
-    stopped_empty = finish_reason == "stop" or (doc.header.dialect == "gemini-sse" and finish_reason == "STOP")
+    terminal_status = asm.get("terminal_status", "unknown")
+    stopped_empty = (
+        finish_reason == "stop"
+        or (doc.header.dialect == "gemini-sse" and finish_reason == "STOP")
+        or (doc.header.dialect == "anthropic-messages" and finish_reason == "end_turn")
+        or (doc.header.dialect == "openai-responses" and terminal_status == "completed")
+    )
 
     if has_tokens or has_reasoning or stopped_empty:
         return [

@@ -904,38 +904,53 @@ def render_audit_html(
 
 
 def render_replay_html(report: ReplayReport, *, known_secrets: Sequence[str] = ()) -> str:
-    """Render an offline HTML summary and detector findings for a trace bundle."""
-    def finding_table(breaches: Sequence[ReplayBreach]) -> str:
+    """Render an offline HTML summary and detector findings for a trace bundle within 80 KiB."""
+    def finding_table(breaches: Sequence[ReplayBreach], max_rows: int) -> str:
         if not breaches:
             return ""
+        shown = breaches[:max_rows]
         rows = []
-        for breach in breaches:
+        for breach in shown:
             finding = breach.finding
-            trace = _esc(scrub_report_text(breach.trace, known_secrets))
-            message = _esc(scrub_report_text(finding.message, known_secrets))
+            trace = _esc(scrub_report_text(breach.trace, known_secrets), 120)
+            message = _esc(scrub_report_text(finding.message, known_secrets), 180)
             rows.append(f"<tr><td>{trace}</td><td>{finding.detector_id}</td><td>{finding.severity}</td><td>{message}</td></tr>")
+        omitted = len(breaches) - len(shown)
+        if omitted > 0:
+            rows.append(f'<tr><td colspan="4" class="muted">... {omitted} more findings omitted to fit 80 KiB budget</td></tr>')
         return (
             "<table><thead><tr><th>Trace</th><th>Detector</th><th>Severity</th><th>Finding</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
 
-    sections = [
-        '<div class="hero"><h1>inferdiff replay</h1>'
-        f"<p>{len(report.traces)} traces · Exit code {report.exit_code}</p></div>"
-    ]
-    if report.regression is None:
-        for trace in report.traces:
-            name = _esc(scrub_report_text(trace.name, known_secrets))
-            breaches = [ReplayBreach(trace.name, finding) for finding in trace.findings]
-            sections.append(
-                f'<section class="sec"><h2>{name}</h2><p>{len(breaches)} findings</p>{finding_table(breaches)}</section>'
-            )
-    else:
-        for section, breaches in report.regression.sections():
-            sections.append(
-                f'<section class="sec"><h2>{section}</h2><p>{len(breaches)} findings</p>{finding_table(breaches)}</section>'
-            )
-    return _wrap_html_document("inferdiff replay", "".join(sections))
+    def _assemble(max_sections: int, max_rows: int) -> str:
+        sections = [
+            '<div class="hero"><h1>inferdiff replay</h1>'
+            f"<p>{len(report.traces)} traces · Exit code {report.exit_code}</p></div>"
+        ]
+        if report.regression is None:
+            shown_traces = report.traces[:max_sections]
+            for trace in shown_traces:
+                name = _esc(scrub_report_text(trace.name, known_secrets), 120)
+                breaches = [ReplayBreach(trace.name, finding) for finding in trace.findings]
+                sections.append(
+                    f'<section class="sec"><h2>{name}</h2><p>{len(breaches)} findings</p>{finding_table(breaches, max_rows)}</section>'
+                )
+            omitted_traces = len(report.traces) - len(shown_traces)
+            if omitted_traces > 0:
+                sections.append(f'<section class="sec"><p class="muted">... {omitted_traces} more traces omitted to fit 80 KiB budget</p></section>')
+        else:
+            for section, breaches in report.regression.sections():
+                sections.append(
+                    f'<section class="sec"><h2>{section}</h2><p>{len(breaches)} findings</p>{finding_table(breaches, max_rows)}</section>'
+                )
+        return _wrap_html_document("inferdiff replay", "".join(sections))
+
+    for max_sections, max_rows in ((len(report.traces), 200), (120, 40), (60, 15), (25, 8), (10, 4), (5, 2), (1, 1)):
+        html_doc = _assemble(max_sections, max_rows)
+        if len(html_doc.encode("utf-8")) <= MAX_HTML_BYTES:
+            return html_doc
+    return _assemble(0, 0)
 
 
 def _doctor_protocol_html(result: ProbeResult, known_secrets: Sequence[str]) -> tuple[str, str]:

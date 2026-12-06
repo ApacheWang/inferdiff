@@ -9,6 +9,7 @@ from contextlib import closing
 from time import monotonic
 from urllib.parse import SplitResult
 
+from .._urls import validate_socket_timeout
 from ..schema import is_finite_number
 from ._task import ProbeTask
 
@@ -18,6 +19,10 @@ _MAX_METRICS_BYTES = 4 * 1024 * 1024
 def validate_timeout(timeout: float) -> None:
     if not is_finite_number(timeout) or not 0 < timeout <= threading.TIMEOUT_MAX:
         raise ValueError("Probe timeout must be a positive finite number.")
+    try:
+        validate_socket_timeout(timeout)
+    except ValueError:
+        raise ValueError("Probe timeout must be a positive finite number.") from None
 
 
 def get_text(

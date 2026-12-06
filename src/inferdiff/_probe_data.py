@@ -48,6 +48,7 @@ SOURCE_FIELDS = {
         )},
     },
     "mooncake": {
+        "status": str,
         "master_endpoint": str, "client_endpoint": str, "master_url": str, "client_url": str,
         "master_status": str, "client_status": str, "master_ready": bool, "client_version": str,
         "delta_quota_rejects": NUMBER, "delta_evict_bytes": NUMBER, "client_deltas": METRIC_MAP,

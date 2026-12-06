@@ -9,77 +9,79 @@ import http.server
 import ipaddress
 import json
 import re
-import socket
 import statistics
 import sys
 import tempfile
 import threading
 import time
 import uuid
-import zlib
 from collections import deque
 from contextlib import ExitStack, closing, suppress
 from itertools import chain
 from pathlib import Path
-from urllib.parse import SplitResult, quote_plus, unquote, unquote_plus, urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from ._http_server import ManagedHTTPServer
+from ._proxy_capture import (
+    _DETECTORS,
+    _FRAME_LIMIT,
+    _STREAM_TYPES,
+    _Capture,
+    _dashboard_findings,
+    _display,
+    _display_path,
+    _elapsed,
+    _frame_metadata,
+    _header_secrets,
+    _issue_markdown,
+    _query_secrets,
+    _request_metadata,
+)
+from ._proxy_http import (
+    _HOP_HEADERS,
+    _READ_SIZE,
+    _RETRYABLE_STATUSES,
+    _UPSTREAM_HEADER,
+    _IncompleteRequest,
+    _UpstreamResponse,
+    _body_chunks,
+    _encode_chunk,
+    _end_to_end,
+    _fallback_auth,
+    _framing,
+    _primary_failure_reason,
+    _upstream_path,
+)
 from ._urls import RecorderError, validate_socket_timeout, validate_url
 from .detectors import Finding, audit_trace
 from .dialects import detect_dialect
-from .exporter import _md_code_span
 from .metrics import METRICS_PATH, PROMETHEUS_CONTENT_TYPE, ProxyMetrics
-from .recorder import (
-    NDJSONFramer,
-    SSEFramer,
-    WireChunk,
-    _iter_chunked_body_strict,
-    _scrub_normalized_data,
-    _scrub_wire_chunk,
-    build_frame_from_chunk,
-)
 from .redact import (
     extract_body_secret_values,
-    extract_header_secret_values,
     extract_url_secret_values,
     has_control_chars,
     is_protocol_enum,
-    is_protocol_event,
-    sanitize_url_path,
     scrub_report_data,
-    scrub_report_text,
 )
 from .schema import (
-    TraceDocument,
-    TraceFrame,
     TraceHeader,
-    assemble_summary,
     extract_effective_params,
-    safe_utf8_len,
-    strict_json_loads,
     write_trace,
 )
 
-_HOP_HEADERS = {
-    "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade",
-}
-_NDJSON_TYPES = {"application/x-ndjson", "application/ndjson"}
-_STREAM_TYPES = {"text/event-stream"} | _NDJSON_TYPES
-_SSE_PREFIXES = (b"data:", b"event:", b"id:", b"retry:", b":")
-_DETECTORS = {"D1", "D2", "D3", "D4"}
-_FINDING_DESCRIPTIONS = {
-    "D1": "The stream reported success with an incomplete or inconsistent tool call.",
-    "D2": "The stream returned empty visible output despite signs of generation.",
-    "D3": "The stream produced fewer tokens than the fixed generation budget.",
-    "D4": "The stream ended without a clean protocol or transport termination.",
-}
+__all__ = [
+    "ProxyServer",
+    "create_proxy_server",
+    "_Capture",
+    "_HOP_HEADERS",
+    "_fallback_auth",
+    "_query_secrets",
+]
+
 _RECENT_EVENT_LIMIT = 100
-_FRAME_LIMIT = 200
 _CAPTURE_BYTES = 16 * 1024 * 1024
 _CAPTURE_FRAMES = 32_768
 _REQUEST_METADATA_BYTES = 4 * 1024 * 1024
-_FINDINGS_PER_DETECTOR = 25
 _DASHBOARD_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
 _UI_ROOT = "/_inferdiff"
 _UI_PAGES = {_UI_ROOT, _UI_ROOT + "/"}
@@ -87,352 +89,6 @@ _UI_STATUS = _UI_ROOT + "/status"
 _UI_CLEAR = _UI_ROOT + "/clear"
 _UI_EVENT_PREFIX = _UI_ROOT + "/event/"
 _UI_ROUTES = _UI_PAGES | {_UI_STATUS, _UI_CLEAR}
-_READ_SIZE = 8192
-_RETRYABLE_STATUSES = {429, 502, 503, 504}
-_UPSTREAM_HEADER = "X-Inferdiff-Upstream"
-_API_KEY_HEADERS = {"api-key", "api_key", "x-api-key", "x-goog-api-key"}
-_URL_QUERY = re.compile(r"((?:https?://|(?<![\w/:])/)[^\s<>\"'\\?#]+)\?[^\s<>\"'\\#]+", re.IGNORECASE)
-_PATH_SUFFIX = re.compile(r"[?#]|%(?:25)*(?:3f|23)", re.IGNORECASE)
-
-
-def _end_to_end(headers):
-    connection_fields = {
-        name.strip().lower()
-        for value in headers.get_all("Connection", [])
-        for name in value.split(",")
-    }
-    return [(name, value) for name, value in headers.items()
-            if name.lower() not in _HOP_HEADERS | connection_fields | {"content-length"}]
-
-
-def _framing(headers) -> tuple[bool, int | None]:
-    codings = [part.strip().lower() for value in headers.get_all("Transfer-Encoding", [])
-               for part in value.split(",")]
-    lengths = [part.strip() for value in headers.get_all("Content-Length", []) for part in value.split(",")]
-    if codings:
-        if codings != ["chunked"] or lengths:
-            raise ValueError("Unsupported HTTP transfer framing.")
-        return True, None
-    if not lengths:
-        return False, None
-    if any(not length.isascii() or not length.isdecimal() or len(length) > 20 for length in lengths):
-        raise ValueError("Invalid HTTP Content-Length.")
-    length = int(lengths[0])
-    if any(int(value) != length for value in lengths):
-        raise ValueError("Conflicting HTTP Content-Length values.")
-    return False, length
-
-
-def _body_chunks(fp, *, chunked: bool, length: int | None):
-    if chunked:
-        yield from _iter_chunked_body_strict(fp, _READ_SIZE)
-        return
-    remaining = length
-    while remaining != 0:
-        size = _READ_SIZE if remaining is None else min(remaining, _READ_SIZE)
-        try:
-            data = fp.read1(size)
-        except (OSError, http.client.HTTPException):
-            yield b"", False
-            return
-        if not data:
-            break
-        if remaining is not None:
-            remaining -= len(data)
-        yield data, True
-    yield b"", remaining in (None, 0)
-
-
-def _encode_chunk(data: bytes) -> bytes:
-    return f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n"
-
-
-def _header_secrets(headers) -> list[str]:
-    secrets = [secret for name, value in headers.items()
-               for secret in extract_header_secret_values({name: value}, min_length=1)]
-    for value in headers.get_all("Authorization", []):
-        # A provider-specific scheme can still carry a key reflected on its own.
-        parts = value.split(None, 1)
-        if len(parts) == 2 and parts[1].strip():
-            secrets.append(parts[1].strip())
-    return secrets
-
-
-def _query_secrets(query: str) -> list[str]:
-    secrets = []
-    for field in query.split("&"):
-        name, sep, value = field.partition("=")
-        raw = value if sep else name
-        if raw:
-            secrets.extend((raw, unquote_plus(raw)))
-    return secrets
-
-
-def _upstream_path(upstream: SplitResult, path: str) -> str:
-    return "*" if path == "*" else upstream.path.rstrip("/") + path
-
-
-def _fallback_auth(headers: list[tuple[str, str]], query: str, key: str) -> str:
-    """Replace credentials in their existing carriers, or use Bearer auth."""
-    replaced = False
-    for index, (name, value) in enumerate(headers):
-        if name.lower() == "authorization":
-            parts = value.split(None, 1)
-            key_value = f"{parts[0]} {key}" if len(parts) == 2 else key
-        elif name.lower() in _API_KEY_HEADERS:
-            key_value = key
-        else:
-            continue
-        headers[index] = (name, key_value)
-        replaced = True
-    fields = query.split("&")
-    for index, field in enumerate(fields):
-        name = field.partition("=")[0]
-        if unquote_plus(name).lower() in _API_KEY_HEADERS | {"key"}:
-            fields[index] = f"{name}={quote_plus(key)}"
-            replaced = True
-    if not replaced:
-        headers.append(("Authorization", f"Bearer {key}"))
-    return "&".join(fields)
-
-
-def _primary_failure_reason(error: OSError | http.client.HTTPException) -> str:
-    if isinstance(error, ConnectionRefusedError):
-        return "ConnectionRefused"
-    if isinstance(error, TimeoutError):
-        return "Timeout"
-    if isinstance(error, socket.gaierror):
-        return "DNSFailure"
-    if isinstance(error, http.client.RemoteDisconnected):
-        return "RemoteDisconnected"
-    if isinstance(error, http.client.HTTPException):
-        return "UpstreamProtocolError"
-    return "SocketError"
-
-
-def _display(text: str, secrets: list[str]) -> str:
-    clean = scrub_report_text(text, secrets)
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in clean)
-
-
-def _display_path(path: str, secrets: list[str]) -> str:
-    path = sanitize_url_path(path)
-    decoded = unquote(path)
-    if decoded != path:
-        scrubbed = scrub_report_text(decoded, secrets)
-        if scrubbed != decoded:
-            path = scrubbed
-    # Encoded URL delimiters can disguise credential-bearing queries or fragments.
-    return _display(_PATH_SUFFIX.split(path, maxsplit=1)[0], secrets)
-
-
-def _scrub_capture_text(text: str, secrets: list[str]) -> str:
-    return scrub_report_text(_URL_QUERY.sub(r"\1", text), secrets)
-
-
-def _request_metadata(raw: bytearray) -> dict:
-    try:
-        body = strict_json_loads(raw)
-    except (ValueError, RecursionError):
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
-class _UpstreamResponse(http.client.HTTPResponse):
-    def _read_status(self):
-        status_line = super()._read_status()
-        # http.client normally skips only 100 Continue before the final response.
-        while 100 <= status_line[1] < 200 and status_line[1] != 101:
-            http.client.parse_headers(self.fp)
-            status_line = super()._read_status()
-        return status_line
-
-
-class _IncompleteRequest(ValueError):
-    """The downstream request body ended before its HTTP framing was complete."""
-
-
-class _Capture:
-    """Collect framed stream evidence after each successful downstream write."""
-
-    def __init__(self, path: str, content_type: str, encoding: str, chunked: bool) -> None:
-        self.media_type = content_type.partition(";")[0].strip().lower()
-        self.detected_dialect = detect_dialect(path, content_type, default="other")
-        self.ndjson = self.media_type in _NDJSON_TYPES
-        if self.ndjson and self.detected_dialect == "other":
-            self.detected_dialect = "ollama-ndjson"
-        self.dialect = "openai-chat" if self.detected_dialect == "other" else self.detected_dialect
-        self.framer = None
-        self.wire: list[WireChunk] = []
-        self.streaming = self.media_type in _STREAM_TYPES
-        self.sniff = chunked and not self.streaming
-        self.prefix = bytearray()
-        self.decoder = None
-        self.gzip = encoding in {"gzip", "x-gzip"}
-        self.available = True
-        self.decoding_clean = True
-        self.limited = False
-        self.decoded_bytes = 0
-        if self.streaming or self.sniff:
-            if self.gzip:
-                self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            elif encoding == "deflate":
-                self.decoder = zlib.decompressobj()
-            elif encoding not in {"", "identity"}:
-                self.available = False
-        if self.streaming and self.available:
-            self.framer = NDJSONFramer() if self.ndjson else SSEFramer()
-
-    def feed(self, data: bytes, now: int) -> None:
-        if self.limited or not self.available or not (self.streaming or self.sniff) or not self.decoding_clean:
-            return
-        try:
-            pieces = (data,) if self.decoder is None else self._decode(data)
-            for piece in pieces:
-                self.decoded_bytes += len(piece)
-                if self.decoded_bytes > _CAPTURE_BYTES:
-                    self._limit()
-                    break
-                self._feed_decoded(piece, now)
-                if self.limited or not (self.sniff or self.streaming):
-                    break
-        except zlib.error:
-            self.decoding_clean = False
-
-    def _limit(self) -> None:
-        self.limited = True
-        self.prefix.clear()
-        self.wire.clear()
-        self.framer = None
-        self.decoder = None
-
-    def _feed_decoded(self, data: bytes, now: int) -> None:
-        if self.sniff and self.framer is None:
-            self.prefix.extend(data)
-            candidate = bytes(self.prefix).removeprefix(b"\xef\xbb\xbf").lstrip()
-            if candidate.startswith(_SSE_PREFIXES):
-                self.streaming = True
-                self.framer = SSEFramer()
-                data = bytes(self.prefix)
-            elif len(self.prefix) < _READ_SIZE and (
-                any(prefix.startswith(candidate) for prefix in _SSE_PREFIXES)
-                or b"\xef\xbb\xbf".startswith(candidate)
-            ):
-                return
-            self.sniff = False
-            self.prefix.clear()
-        if self.framer is not None:
-            self.wire.extend(self.framer.feed(data, now))
-            if len(self.wire) > _CAPTURE_FRAMES:
-                self._limit()
-
-    def _decode(self, data: bytes):
-        while True:
-            if self.decoder.eof:
-                if not data:
-                    return
-                if not self.gzip:
-                    self.decoding_clean = False
-                    return
-                self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            piece = self.decoder.decompress(data, _READ_SIZE)
-            data = self.decoder.unused_data if self.decoder.eof else self.decoder.unconsumed_tail
-            if piece:
-                yield piece
-            if not data and len(piece) < _READ_SIZE:
-                return
-
-    def document(self, header: TraceHeader, secrets: list[str], *, start: int, end: int, clean: bool) -> TraceDocument:
-        assert self.framer is not None
-        self.wire.extend(self.framer.finish(end))
-        frames: list[TraceFrame] = []
-        prev_ms, prev_text = 0.0, ""
-
-        def scrub(text: str) -> str:
-            return _scrub_capture_text(text, secrets)
-
-        for chunk in self.wire:
-            frame, prev_text = build_frame_from_chunk(
-                _scrub_wire_chunk(chunk, self.dialect, secrets, scrub_text=scrub), seq=len(frames), dialect=self.dialect,
-                prev_rel_ms=prev_ms, t0_ns=start, sglang_prev_text=prev_text,
-            )
-            if frame.parse_error:
-                code, sep, detail = frame.parse_error.partition(": ")
-                frame.parse_error = code + sep + scrub_report_text(detail, secrets)
-            frame.norm = _scrub_normalized_data(frame.norm, self.dialect, secrets)
-            frames.append(frame)
-            prev_ms = frame.t_rel_ms
-        clean = clean and self.decoding_clean and (self.decoder is None or self.decoder.eof)
-        summary = assemble_summary(header, frames, total_ms=_elapsed(start, end), socket_eof_clean=clean,
-                                   ndjson=self.ndjson)
-        summary.assembled = _scrub_normalized_data(summary.assembled, self.dialect, secrets)
-        summary.assembled["content_utf8_bytes"] = safe_utf8_len(summary.assembled["content_text"])
-        return TraceDocument(header, frames, summary)
-
-
-def _elapsed(start: int, end: int) -> float:
-    return round((end - start) / 1_000_000, 3)
-
-
-def _frame_metadata(frame: TraceFrame, dialect: str) -> dict:
-    norm = frame.norm
-    event = frame.sse_event
-    if frame.is_done_sentinel:
-        event = "[DONE]"
-    elif not event or not is_protocol_event(dialect, event):
-        event = norm.get("phase", "UNKNOWN")
-    reason = norm.get("finish_reason")
-    return {
-        "seq": frame.seq, "t_rel_ms": frame.t_rel_ms, "dt_ms": frame.dt_ms, "event": event,
-        "finish_reason": reason if is_protocol_enum(dialect, "finish_reason", reason) else None,
-        "terminal": norm.get("phase") == "TERMINAL", "parse_error": bool(frame.parse_error),
-        "content_bytes": safe_utf8_len(norm.get("text_delta") or ""),
-        "tool_call_count": len(norm.get("tool_deltas") or []),
-    }
-
-
-def _dashboard_findings(findings: list[Finding]) -> list[dict]:
-    # Detector messages/evidence can include provider-supplied names and parse excerpts.
-    retained = []
-    counts: dict[str, int] = {}
-    for finding in findings:
-        detector = finding.detector_id
-        count = counts.get(detector, 0)
-        if count < _FINDINGS_PER_DETECTOR:
-            retained.append({
-                "detector_id": detector, "code": finding.code, "severity": finding.severity,
-                "message": _FINDING_DESCRIPTIONS[detector], "frame_seq": finding.frame_seq,
-            })
-            counts[detector] = count + 1
-    return retained
-
-
-def _issue_markdown(event: dict) -> str:
-    request = _md_code_span(f"{event['method']} {event['path']}")
-    ttft = event["ttft_ms"]
-    ttft_note = "Unavailable" if ttft is None else f"{ttft:g} ms"
-    lines = [
-        "## inferdiff proxy incident", "", "### Request and stream", "",
-        f"- Request: {request}",
-        f"- HTTP status: {event['status']}",
-        f"- Dialect: {event['dialect'] or 'Unknown'}",
-        f"- Finish: {event['finish_reason'] or event['terminal_status'] or 'Unknown'}",
-        f"- TTFT: {ttft_note}",
-        f"- Total time: {event['total_ms']:g} ms",
-        f"- Frames: {event['frame_count']}", "", "### Findings", "",
-    ]
-    for finding in event["findings"]:
-        seq = finding["frame_seq"]
-        frame = f" at frame {seq}" if seq is not None else ""
-        lines.append(f"- **{finding['severity']} {finding['detector_id']}** `{finding['code']}`{frame}. "
-                     f"{finding['message']}")
-    if event["capture_status"] is not None:
-        lines.append("No verdict. Capture was incomplete.")
-    elif not event["findings"]:
-        lines.append("No D1–D4 findings.")
-    elif event["findings_count"] > len(event["findings"]):
-        lines.append(f"\n{event['findings_count'] - len(event['findings'])} additional findings omitted.")
-    return "\n".join(lines) + "\n"
 
 
 def _json_bytes(data: dict) -> bytes:
@@ -712,16 +368,25 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
                     if fallback is not None and response.status in _RETRYABLE_STATUSES:
                         primary_failure_reason = f"HTTP {response.status}"
                     elif fallback is not None and response.status == 200 and self.command != "HEAD":
-                        chunked, length = _framing(response.headers)
-                        media_type = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
-                        if chunked or media_type in _STREAM_TYPES:
-                            chunks = _body_chunks(response.fp, chunked=chunked, length=length)
-                            first = next(chunks)
-                            first_body_time = time.monotonic_ns()
-                            if not first[0] and not first[1]:
-                                primary_failure_reason = "UpstreamBodyIncomplete"
-                            else:
-                                response_chunks = chain((first,), chunks)
+                        try:
+                            chunked, length = _framing(response.headers)
+                        except ValueError:
+                            primary_failure_reason = "UpstreamProtocolError"
+                        else:
+                            media_type = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+                            if chunked or media_type in _STREAM_TYPES:
+                                chunks = _body_chunks(response.fp, chunked=chunked, length=length)
+                                first = next(chunks)
+                                first_body_time = time.monotonic_ns()
+                                if not first[0] and not first[1]:
+                                    primary_failure_reason = "UpstreamBodyIncomplete"
+                                else:
+                                    response_chunks = chain((first,), chunks)
+                    elif fallback is not None:
+                        try:
+                            _framing(response.headers)
+                        except ValueError:
+                            primary_failure_reason = "UpstreamProtocolError"
 
                 # Only the request is replayed. Commit one set of response headers and never retry after that.
                 if primary_failure_reason is not None:
@@ -821,7 +486,8 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             outgoing_target += "?" + outgoing_query
 
         conn_class = http.client.HTTPSConnection if upstream.scheme == "https" else http.client.HTTPConnection
-        conn = stack.enter_context(closing(conn_class(upstream.hostname, upstream.port, timeout=self.server.socket_timeout)))
+        port = upstream.port or (443 if upstream.scheme == "https" else 80)
+        conn = stack.enter_context(closing(conn_class(upstream.hostname, port, timeout=self.server.socket_timeout)))
         conn.response_class = _UpstreamResponse
         conn.putrequest(self.command, outgoing_target, skip_host=True, skip_accept_encoding=True)
         conn.putheader("Host", upstream.netloc)

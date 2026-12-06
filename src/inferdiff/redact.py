@@ -66,9 +66,11 @@ SAFE_EXPORT_QUERY_KEYS = frozenset(
 
 _SENSITIVE_BODY_KEY_RE = re.compile(
     r"(?i)(?:^|[_\-\.])("
-    r"api[_\-]?key|secret|password|passwd|auth|authorization|cookie|"
-    r"credential|credentials|bearer|private[_\-]?key|client[_\-]?secret|"
-    r"access[_\-]?token|refresh[_\-]?token|id[_\-]?token|session[_\-]?token|auth[_\-]?token"
+    r"api[_\-]?key|secret|secret[_\-]?key|secret[_\-]?access[_\-]?key|signing[_\-]?key|client[_\-]?key|"
+    r"password|passwd|auth|authorization|cookie|"
+    r"credential|credentials|bearer|bearer[_\-]?token|private[_\-]?key|client[_\-]?secret|"
+    r"access[_\-]?token|refresh[_\-]?token|id[_\-]?token|session[_\-]?token|auth[_\-]?token|"
+    r"api[_\-]?token|oauth[_\-]?token"
     r")$"
 )
 
@@ -82,8 +84,10 @@ _SECRET_VALUE_PATTERNS = (
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
     re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{8,}"),
     re.compile(
-        r"(?i)\b(api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret|password|passwd)"
-        r"(\s*[:=]\s*[\"']?)([^\s\"',;}{&]{4,})"
+        r"(?i)\b(api[_\-]?key|access[_\-]?token|refresh[_\-]?token|auth[_\-]?token|id[_\-]?token|"
+        r"session[_\-]?token|api[_\-]?token|oauth[_\-]?token|bearer[_\-]?token|client[_\-]?secret|"
+        r"private[_\-]?key|secret[_\-]?key|secret|password|passwd)"
+        r"([\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{&]{4,})"
     ),
 )
 
@@ -171,10 +175,29 @@ _WIRE_ENUMS = {
     },
 }
 _WIRE_KEYS = {
-    "anthropic-messages": {("delta", "stop_sequence"), ("content_block", "input")},
-    "openai-chat": {("choices", None, "delta", "tool_calls"), ("choices", None, "stop_reason")},
-    "ollama-ndjson": {("done",), ("message", "tool_calls")},
-    "sglang-native": {("meta_info", "finish_reason", "matched")},
+    "anthropic-messages": {
+        ("delta", "stop_sequence"), ("delta", "text"), ("delta", "thinking"), ("delta", "partial_json"),
+        ("content_block", "input"), ("content_block", "text"), ("content_block", "thinking"), ("content_block", "name"),
+    },
+    "openai-chat": {
+        ("choices", None, "delta", "content"), ("choices", None, "delta", "reasoning"),
+        ("choices", None, "delta", "reasoning_content"), ("choices", None, "delta", "role"),
+        ("choices", None, "delta", "tool_calls"), ("choices", None, "delta", "tool_calls", None, "function", "name"),
+        ("choices", None, "delta", "tool_calls", None, "function", "arguments"),
+        ("choices", None, "stop_reason"),
+    },
+    "openai-responses": {
+        ("delta",), ("arguments",), ("item", "arguments"), ("item", "name"),
+    },
+    "gemini-sse": {
+        ("candidates", None, "content", "parts", None, "text"),
+        ("candidates", None, "content", "parts", None, "thought"),
+        ("candidates", None, "content", "parts", None, "functionCall"),
+    },
+    "ollama-ndjson": {
+        ("done",), ("message", "content"), ("message", "thinking"), ("message", "role"), ("message", "tool_calls"),
+    },
+    "sglang-native": {("text",), ("meta_info", "finish_reason", "matched")},
 }
 
 
@@ -358,13 +381,19 @@ def sanitize_url_path(path: str) -> str:
     return _sanitize_url_path(path)[0]
 
 
+_PCT_UPPER_RE = re.compile(r"%[0-9A-F]{2}")
+
+
 def _secret_variants(known_secrets: Sequence[str], min_length: int) -> dict[str, str]:
     variants = {}
     for secret in sorted({s for s in known_secrets if isinstance(s, str) and len(s) >= min_length}):
-        for variant in (
-            secret, urllib.parse.quote(secret, safe="", errors="replace"), urllib.parse.quote(secret, errors="replace"),
-            urllib.parse.quote_plus(secret, errors="replace"), json.dumps(secret, ensure_ascii=True)[1:-1],
-        ):
+        encoded = (
+            urllib.parse.quote(secret, safe="", errors="replace"),
+            urllib.parse.quote(secret, errors="replace"),
+            urllib.parse.quote_plus(secret, errors="replace"),
+        )
+        lowered = tuple(_PCT_UPPER_RE.sub(lambda m: m.group(0).lower(), val) for val in encoded)
+        for variant in (secret, *encoded, *lowered, json.dumps(secret, ensure_ascii=True)[1:-1]):
             variants.setdefault(variant, secret)
     return variants
 
@@ -384,6 +413,19 @@ def scrub_report_text(text: str, known_secrets: Sequence[str] = ()) -> str:
     if not text:
         return text
 
+    def clean_url(match: re.Match[str]) -> str:
+        try:
+            return sanitize_url_for_export(match.group())
+        except ValueError:
+            return "[redacted URL]"
+
+    def clean_quoted_header(match: re.Match[str]) -> str:
+        value = match.group(3)
+        return match.group()[:-len(value)] + f"{value[0]}[redacted]{value[0]}"
+
+    # Sanitize intact URLs before percent-decoding so %20 inside a URL cannot split trailing query secrets.
+    text = _REPORT_URL_RE.sub(clean_url, text)
+
     variants = _secret_variants(known_secrets, 1)
     if variants:
         pattern = _secret_pattern(variants)
@@ -394,16 +436,6 @@ def scrub_report_text(text: str, known_secrets: Sequence[str] = ()) -> str:
             clean_decoded = pattern.sub("[redacted]", decoded)
             if clean_decoded != decoded:
                 text = clean_decoded
-
-    def clean_url(match: re.Match[str]) -> str:
-        try:
-            return sanitize_url_for_export(match.group())
-        except ValueError:
-            return "[redacted URL]"
-
-    def clean_quoted_header(match: re.Match[str]) -> str:
-        value = match.group(3)
-        return match.group()[:-len(value)] + f"{value[0]}[redacted]{value[0]}"
 
     text = _REPORT_URL_RE.sub(clean_url, text)
     text = _REPORT_QUOTED_HEADER_RE.sub(clean_quoted_header, text)
@@ -648,7 +680,7 @@ def _collect_sensitive_values(obj: Any, out: list[str]) -> None:
                     out.append(parts[1])
             else:
                 _collect_sensitive_values(v, out)
-    elif isinstance(obj, list):
+    elif isinstance(obj, (list, tuple)):
         for item in obj:
             _collect_sensitive_values(item, out)
 
@@ -670,16 +702,18 @@ def sanitize_body_for_export(obj: Any, *, key_name: str = "", known_secrets: Seq
             for k, v in node.items():
                 k_str = str(k)
                 if _is_report_credential(k_str):
-                    out[k_str] = f"$REDACTED_sha256:{fingerprint8(str(v))}"
+                    out[scrub(k_str)] = f"$REDACTED_sha256:{fingerprint8(str(v))}"
                 else:
                     out[scrub(k_str)] = _walk(v)
             return out
-        if isinstance(node, list):
+        if isinstance(node, (list, tuple)):
             return [_walk(item) for item in node]
         if isinstance(node, str):
             return scrub(node)
         return node
 
+    if key_name and _is_report_credential(key_name):
+        return f"$REDACTED_sha256:{fingerprint8(str(obj))}"
     return _walk(obj)
 
 

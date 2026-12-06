@@ -154,6 +154,8 @@ def series_deltas(
         if require_counter_type and before_type is None and after_type is None and not name.endswith("_total"):
             continue
         if before_type != after_type or before_type not in (None, "counter"):
+            if before_type is None and after_type == "counter" and key in after_series and key not in before_series:
+                first_seen.add(name)
             incomplete = True
             continue
         if key in after_series and key not in before_series:

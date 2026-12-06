@@ -188,7 +188,12 @@ def extract_effective_params(body: Dict[str, Any], dialect: str) -> Dict[str, An
     seed = raw_seed if is_strict_int(raw_seed) else None
 
     # Resolve each stop type independently using container precedence so explicit empty or null overrides win
-    stop_key = "stopSequences" if dialect == "gemini-sse" else "stop"
+    if dialect == "gemini-sse":
+        stop_key = "stopSequences"
+    elif dialect == "anthropic-messages":
+        stop_key = "stop_sequences"
+    else:
+        stop_key = "stop"
     found_stop, raw_stop = _pick_first_present(containers, (stop_key,), allow_null_override=True)
     stop_sequences = _normalize_str_stop_value(raw_stop) if (found_stop and raw_stop is not None) else []
 
@@ -595,6 +600,8 @@ def assemble_summary(
             protocol_violations.append(f"frame#{frame.seq}: payload_after_responses_terminal")
         elif dialect == "ollama-ndjson" and saw_done_sentinel:
             protocol_violations.append(f"frame#{frame.seq}: frame_after_ollama_done")
+        elif dialect == "anthropic-messages" and saw_done_sentinel:
+            protocol_violations.append(f"frame#{frame.seq}: frame_after_message_stop")
 
         if is_sse_done:
             saw_raw_sse_done = True
@@ -1018,9 +1025,19 @@ def parse_trace(lines: Iterable[str], *, source: str, max_frames: int = MAX_TRAC
         if parse_err is not None and not isinstance(parse_err, str):
             raise TraceSchemaError(f"{ctx}: field 'parse_error' must be str or null")
         norm = _require_type(rec, "norm", dict, ctx)
+        for text_field in ("text_delta", "reasoning_delta"):
+            if text_field in norm and norm[text_field] is not None and not isinstance(norm[text_field], str):
+                raise TraceSchemaError(f"{ctx}: field 'norm.{text_field}' must be str or null")
+        if "closed_events" in norm and norm["closed_events"] is not None:
+            if not isinstance(norm["closed_events"], list) or not all(isinstance(ev, str) for ev in norm["closed_events"]):
+                raise TraceSchemaError(f"{ctx}: field 'norm.closed_events' must be list of str")
         if "tool_deltas" in norm and norm["tool_deltas"] is not None:
             if not isinstance(norm["tool_deltas"], list) or not all(isinstance(td, dict) for td in norm["tool_deltas"]):
                 raise TraceSchemaError(f"{ctx}: field 'norm.tool_deltas' must be list of objects")
+            for td in norm["tool_deltas"]:
+                for arg_field in ("arguments_delta", "args_delta"):
+                    if arg_field in td and td[arg_field] is not None and not isinstance(td[arg_field], str):
+                        raise TraceSchemaError(f"{ctx}: field 'norm.tool_deltas[].{arg_field}' must be str or null")
         if "usage" in norm and norm["usage"] is not None and not isinstance(norm["usage"], dict):
             raise TraceSchemaError(f"{ctx}: field 'norm.usage' must be object or null")
         frames.append(

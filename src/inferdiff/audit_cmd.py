@@ -120,7 +120,13 @@ def audit_capture(
             raise ValueError("Invalid data in the recorded trace.") from None
 
         # Preserve transport, budget and storage evidence recorded alongside the wire.
-        seen = {(item["detector_id"], item["severity"]) for item in findings}
+        # Wire-level D2 (invalid UTF-8) and D3 (tool index collision) are distinct from
+        # detector-level D2 (ghost budget) and D3 (short generation), so never suppress the latter.
+        seen = {
+            (item["detector_id"], item["severity"])
+            for item in findings
+            if item["detector_id"] not in ("D2", "D3")
+        }
         findings.extend(_recorded_finding(finding, len(doc.frames)) for finding in recorded
                         if (finding.detector_id, finding.severity) not in seen)
     else:
@@ -215,11 +221,24 @@ def stream_audit_cases(report: dict, *, recorded: bool, only: set[str] | None) -
     if only is not None:
         rules &= only
     outcomes: dict[str, list[tuple[str, str]]] = {rule: [] for rule in rules}
+    rule_messages: dict[str, set[str]] = {}
     for finding in report["findings"]:
         status = "FAIL" if finding["severity"] == "P0" else "WARN"
-        outcomes.setdefault(finding["detector_id"], []).append((status, _finding_line(finding)))
-    cases = [_ReportCase(rule, DETECTOR_NAMES.get(rule, rule) if recorded else rule, "audit",
-                         outcomes=tuple(notes), trace_path="capture") for rule, notes in sorted(outcomes.items())]
+        rule_id = finding["detector_id"]
+        outcomes.setdefault(rule_id, []).append((status, _finding_line(finding)))
+        rule_messages.setdefault(rule_id, set()).add(finding["message"])
+    cases = []
+    for rule, notes in sorted(outcomes.items()):
+        msgs = rule_messages.get(rule, set())
+        if not recorded:
+            name = rule
+        elif rule == "D2" and msgs == {"The stream contains U+FFFD or invalid Unicode."}:
+            name = "INVALID_UTF8_CORRUPTION"
+        elif rule == "D3" and msgs == {"Multiple tool calls used the same tool index."}:
+            name = "TOOL_INDEX_COLLISION"
+        else:
+            name = DETECTOR_NAMES.get(rule, rule)
+        cases.append(_ReportCase(rule, name, "audit", outcomes=tuple(notes), trace_path="capture"))
     if report["exit_code"] == EXIT_SEMANTIC_REGRESSION:
         cases.append(_ReportCase(None, "Audit verdict", "audit", outcomes=(("FAIL", "Strict audit detected a warning."),)))
     return cases

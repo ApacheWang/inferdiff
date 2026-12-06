@@ -186,7 +186,8 @@ def _wire_identity(doc: TraceDocument, clean: Callable[[str], str]) -> tuple[lis
         for part in (obj, obj.get("message"), obj.get("response")):
             if not isinstance(part, dict):
                 continue
-            model, fingerprint = part.get("model"), part.get("system_fingerprint")
+            model = part.get("model") or part.get("modelVersion")
+            fingerprint = part.get("system_fingerprint")
             if isinstance(model, str) and model:
                 models.add(clean(model))
             if isinstance(fingerprint, str) and fingerprint:

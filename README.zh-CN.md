@@ -67,14 +67,14 @@ inferdiff diff examples/case1_responses_truncated_tool/baseline.trace.jsonl \
 | **定时巡检与告警通知** | `inferdiff watch --base-url <url> --prom-out watch.prom --webhook-url <url>`（支持飞书 / Lark / 通用 Webhook） | [docs/proxy-and-observability.md](docs/proxy-and-observability.md#continuous-canary-monitoring-inferdiff-watch) |
 | **离线审计、比对与目录回放** | `inferdiff audit -`、`inferdiff diff a.jsonl b.jsonl`、`inferdiff replay ./after --baseline ./before` | [docs/ci-and-testing.md](docs/ci-and-testing.md) |
 | **双端 PK 与非侵入式 KV/存储探针** | `inferdiff compare ...`、`inferdiff record --probe-lmcache / --probe-mooncake-* / --probe-pid` | [docs/probes-and-storage.md](docs/probes-and-storage.md#non-invasive-kv-and-storage-probes-d6d8) |
-| **pytest SDK、CI 脚手架与 Action** | `from inferdiff.testing import assert_sse_honest`、`inferdiff init`、`ApacheWang/inferdiff@v0.2.0` | [docs/ci-and-testing.md](docs/ci-and-testing.md#python-assertions--pytest-plugin-inferdifftesting) |
+| **pytest SDK、CI 脚手架与 Action** | `from inferdiff.testing import assert_sse_honest`、`inferdiff init`、`ApacheWang/inferdiff@v0.2.1` | [docs/ci-and-testing.md](docs/ci-and-testing.md#python-assertions--pytest-plugin-inferdifftesting) |
 | **本地 HTTP 200 故障基准（15/15）** | `python benchmarks/run_fault_matrix.py`（5 种协议、5 项正常对照、2 项首字节前切换恢复） | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) |
 
 ### GitHub Action 一键接入 CI 门禁
 
 ```yaml
 - name: Run inferdiff wire gate
-  uses: ApacheWang/inferdiff@v0.2.0
+  uses: ApacheWang/inferdiff@v0.2.1
   with:
     url: http://127.0.0.1:8080/v1
     profile: full

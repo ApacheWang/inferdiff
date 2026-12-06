@@ -96,13 +96,13 @@ inferdiff badge doctor.json --out inferdiff.svg --label "Wire health"
 
 `init` generates a GitHub Actions canary workflow, a GitLab CI include, or an offline replay pre-commit hook (using `LLM_API_KEY` for authenticated endpoints; pass `--output` or `--force` as needed). `badge` converts doctor JSON (or `-` from stdin) into a self-contained SVG grade badge.
 
-## GitHub Action (`ApacheWang/inferdiff@v0.2.0`)
+## GitHub Action (`ApacheWang/inferdiff@v0.2.1`)
 
 ### Live Canary Gate
 
 ```yaml
 - name: Run inferdiff wire gate
-  uses: ApacheWang/inferdiff@v0.2.0
+  uses: ApacheWang/inferdiff@v0.2.1
   with:
     url: http://127.0.0.1:8080/v1
     profile: full
@@ -114,7 +114,7 @@ inferdiff badge doctor.json --out inferdiff.svg --label "Wire health"
 
 ```yaml
 - name: Run inferdiff wire gate with CI reports
-  uses: ApacheWang/inferdiff@v0.2.0
+  uses: ApacheWang/inferdiff@v0.2.1
   with:
     before-trace: traces/baseline.trace.jsonl
     after-trace: traces/target.trace.jsonl
@@ -122,7 +122,7 @@ inferdiff badge doctor.json --out inferdiff.svg --label "Wire health"
     junit-output: reports/inferdiff.xml
 ```
 
-- `version: bundled` (default) installs from the Action checkout; `version: ""` installs latest PyPI; `version: "0.2.0"` pins an exact version.
+- `version: bundled` (default) installs from the Action checkout; `version: ""` installs latest PyPI; `version: "0.2.1"` pins an exact version.
 - `upload-artifact` controls uploading the HTML waterfall artifact. Upload SARIF/JUnit separately when needed.
 - On the CLI, `--out-sarif` (SARIF 2.1.0) and `--out-junit` (JUnit XML) are supported on `doctor`, `audit`, `diff`, and `replay` (`compare` supports `--out-junit`).
 

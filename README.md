@@ -67,14 +67,14 @@ inferdiff diff examples/case1_responses_truncated_tool/baseline.trace.jsonl \
 | **Scheduled Watch & Webhooks** | `inferdiff watch --base-url <url> --prom-out watch.prom --webhook-url <url>` | [Proxy, Failover & Watch](https://github.com/ApacheWang/inferdiff/blob/main/docs/proxy-and-observability.md#continuous-canary-monitoring-inferdiff-watch) |
 | **Offline Audit, Diff & Replay** | `inferdiff audit -`, `inferdiff diff a.jsonl b.jsonl`, `inferdiff replay ./after --baseline ./before` | [CI, Replay, Compare & pytest](https://github.com/ApacheWang/inferdiff/blob/main/docs/ci-and-testing.md) |
 | **A/B Compare & Storage Probes** | `inferdiff compare ...`, `inferdiff record --probe-lmcache / --probe-mooncake-* / --probe-pid` | [Probes & Storage](https://github.com/ApacheWang/inferdiff/blob/main/docs/probes-and-storage.md#non-invasive-kv-and-storage-probes-d6d8) |
-| **pytest SDK, CI Scaffold & Action** | `from inferdiff.testing import assert_sse_honest`, `inferdiff init`, `ApacheWang/inferdiff@v0.2.0` | [CI, Replay, Compare & pytest](https://github.com/ApacheWang/inferdiff/blob/main/docs/ci-and-testing.md#python-assertions--pytest-plugin-inferdifftesting) |
+| **pytest SDK, CI Scaffold & Action** | `from inferdiff.testing import assert_sse_honest`, `inferdiff init`, `ApacheWang/inferdiff@v0.2.1` | [CI, Replay, Compare & pytest](https://github.com/ApacheWang/inferdiff/blob/main/docs/ci-and-testing.md#python-assertions--pytest-plugin-inferdifftesting) |
 | **Local Fault Benchmark (15/15)** | `python benchmarks/run_fault_matrix.py` (5 dialects, 5 healthy controls, 2 pre-body failovers) | [Benchmark Results](https://github.com/ApacheWang/inferdiff/blob/main/benchmarks/RESULTS.md) |
 
 ### GitHub Action (One-Step CI Gate)
 
 ```yaml
 - name: Run inferdiff wire gate
-  uses: ApacheWang/inferdiff@v0.2.0
+  uses: ApacheWang/inferdiff@v0.2.1
   with:
     url: http://127.0.0.1:8080/v1
     profile: full
